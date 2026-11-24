@@ -51,6 +51,12 @@ public:
         }
     }
 
+    // Reverses the direction of every channel: +deg then goes to the SHORTER pulse (920 us at +TRAVEL_DEG).
+    // For servos programmed so that 920..2120 us runs +48.06..-48.06 deg. Call BEFORE begin(). Default false
+    // (the original HastaDAQ servos: 920 us = -48.06 deg), so existing sketches are unchanged.
+    void setReversed(bool reversed) { _dir = reversed ? -1.0f : 1.0f; }
+    bool reversed() const { return _dir < 0.0f; }
+
     void begin() {
         for (int i = 0; i < 16; i++) {
             _data.ch[i] = CENTRE_COUNT; // neutral (1520 us) on every unused channel
@@ -77,10 +83,10 @@ public:
     // lastCommandedDeg() reports what was actually sent after that clamp.
     void writeDeg(uint8_t index, float deg) {
         if (index >= _numServos) return;
-        int16_t value = (int16_t)lroundf(CENTRE_COUNT + deg * COUNTS_PER_DEG);
+        int16_t value = (int16_t)lroundf(CENTRE_COUNT + _dir * deg * COUNTS_PER_DEG);
         value = constrain(value, _chMin[index], _chMax[index]);
         _data.ch[_channels[index]] = value;
-        _lastCommandedDeg[index] = (value - CENTRE_COUNT) / COUNTS_PER_DEG;
+        _lastCommandedDeg[index] = _dir * (value - CENTRE_COUNT) / COUNTS_PER_DEG;
     }
 
     void writeAllDeg(float deg) {
@@ -125,6 +131,7 @@ private:
     int16_t _chMax[MAX_SERVOS];
     float _lastCommandedDeg[MAX_SERVOS] = {0};
     bool _fast = false;
+    float _dir = 1.0f; // +1 normal, -1 reversed (setReversed)
     bfs::SbusData _data;
     bfs::SbusTx _sbusTx;
 };

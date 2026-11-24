@@ -41,8 +41,8 @@ enum class EncType : uint8_t { NONE = 0, MT6835 = 1, ORBIS = 2, ORBIS_MT = 3, RM
 // default to RM08 because an unplugged RM08 line is rejected by its frame check (no garbage is ever reported).
 static const EncType ENC_DEFAULT_TYPES[5] = {
     EncType::MT6835, // ENC1 (SPI)
-    EncType::NONE,   // ENC2 (SPI)
-    EncType::NONE,   // ENC3 (SPI)
+    EncType::MT6835, // ENC2 (SPI)
+    EncType::ORBIS,  // ENC3 (SPI), RLS Orbis BR20 single-turn, SPI mode 1 (verified on the bench)
     EncType::RM08,   // ENC4 = SSI1
     EncType::RM08,   // ENC5 = SSI2
 };
@@ -51,7 +51,7 @@ static const EncType ENC_DEFAULT_TYPES[5] = {
 static const uint8_t ENC_CS_PINS[3] = { 13, 9, 8 };
 // SSI pins: shared clock, DATA1; DATA2 must be the next GPIO (the PIO samples both with one IN instruction)
 static const uint8_t SSI_CLK_PIN = 17, SSI_DATA1_PIN = 18;
-static const uint32_t SSI_CLOCK_HZ = 500000; // same as the owner's known-good ESP32 sketch; the RM08 allows up to 4 MHz
+static const uint32_t SSI_CLOCK_HZ = 500000; // the ESP32 sketch's rate; the RM08 allows up to 4 MHz. (A 100 kHz test during bring-up changed nothing: the intermittent read was a broken wire.)
 static const uint32_t ENC_POLL_US = 1000;    // read each active port at most every 1 ms
 
 class EncoderPorts {
@@ -166,18 +166,36 @@ public:
         return 0;
     }
 
+    // Raw 32-bit SSI frame of the last read (accepted or not), MSB = first clock; 0 for a non-SSI port. Bench debugging:
+    // 0xFFFFFFFF = line idle/pulled up (nothing driving it), 0 = held low, anything else shows what the encoder sent.
+    uint32_t rawFrame(uint8_t port) const {
+        if (port < NUM_PORTS && isOrbis(_type[port])) return _orb[port].lastWord(); // 16-bit position+status word
+        return isSsiPort(port) ? _ssi.lastFrame(port - NUM_SPI_PORTS) : 0;
+    }
+    bool hasRaw(uint8_t port) const { return isSsiPort(port) || (port < NUM_PORTS && isOrbis(_type[port])); }
+
     // Continuous angle (deg, relative to the port's zero); NaN if the port is NONE (or an RM08 that has never
     // given a good frame).
     float angleDeg(uint8_t port) const {
         if (port >= NUM_PORTS) return NAN;
+        float deg;
         switch (_type[port]) {
-            case EncType::MT6835: return _mt[port].getDegrees();
+            case EncType::MT6835: deg = _mt[port].getDegrees(); break;
             case EncType::ORBIS:
-            case EncType::ORBIS_MT: return _orb[port].getDegrees();
-            case EncType::RM08: return _ssi.getDegrees(port - NUM_SPI_PORTS);
+            case EncType::ORBIS_MT: deg = _orb[port].getDegrees(); break;
+            case EncType::RM08: deg = _ssi.getDegrees(port - NUM_SPI_PORTS); break;
             default: return NAN;
         }
+        return _invert[port] ? -deg : deg;
     }
+
+    // Orientation: true = the angle is sign-flipped, for an encoder that turns the "wrong" way round for the model's
+    // convention. It only changes the sign of what angleDeg() reports. The saved-zero API below (zeroOffsetRaw /
+    // setZeroOffsetRaw) is the raw absolute angle that reads as 0, so a stored zero stays valid whichever way the
+    // orientation is set. Not saved on the board: the host re-sends it on connect (ENCCONFIG "invert"). Flipping it under
+    // a running control loop would flip that loop's feedback sign, so the SCPI layer refuses that.
+    void setInvert(uint8_t port, bool invert) { if (port < NUM_PORTS) _invert[port] = invert; }
+    bool invert(uint8_t port) const { return port < NUM_PORTS && _invert[port]; }
 
     void zero(uint8_t port) {
         if (port >= NUM_PORTS) return;
@@ -229,5 +247,6 @@ private:
     Rm08Ssi _ssi; // both SSI ports, one PIO state machine
     EncType _type[NUM_PORTS] = { EncType::NONE, EncType::NONE, EncType::NONE, EncType::NONE, EncType::NONE };
     bool _valid[NUM_PORTS] = { false, false, false, false, false };
+    bool _invert[NUM_PORTS] = { false, false, false, false, false };
     uint32_t _lastPollUs = 0;
 };

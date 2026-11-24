@@ -27,8 +27,11 @@ struct HastaDaqSample {
     float controlOutputDeg;
     float servoDeg[NUM_CHANNELS];
     float encExtraDeg[NUM_EXTRA_ENCODERS]; // ENC2..ENC5, NaN if not fitted
+    // appended after that (100 bytes per sample in total with 5 channels):
+    float adc1Eng, adc2Eng;                // calibrated strain-gauge values (gain * mV + offset, see ADCCAL)
+    float controlRollDeg, controlYawDeg;   // roll and yaw PID outputs (controlOutputDeg is the pitch loop)
 };
-static_assert(sizeof(HastaDaqSample) == 4 * (4 + 3 + 3 + 2) + 4 * NUM_CHANNELS + 4 * NUM_EXTRA_ENCODERS,
+static_assert(sizeof(HastaDaqSample) == 4 * (4 + 3 + 3 + 2) + 4 * NUM_CHANNELS + 4 * NUM_EXTRA_ENCODERS + 4 * 4,
     "HastaDaqSample must pack with no padding -- DATA?/UDP send it raw over the wire");
 
 const uint16_t MAX_SAMPLES = 3000; // ~252KB at 5 channels + 4 extra encoders -- 15s at 200Hz / 30s at 100Hz

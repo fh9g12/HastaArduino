@@ -18,16 +18,7 @@
     <ClCompile Include="HastaDAQ_v2.ino" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="ChannelMixer.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Sensors.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="CaptureManager.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="EncoderPorts.h">
+    <ClInclude Include="__vm\.HastaDAQ_v2.vsarduino.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

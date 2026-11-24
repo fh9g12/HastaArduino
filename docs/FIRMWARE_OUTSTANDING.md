@@ -16,13 +16,14 @@ SBUS out GP20/GP21 all match `EncoderPorts.h` and the sketch header.
 ## Written, never run on hardware (first bench session)
 
 - [ ] **RM08 SSI driver** (`HastaDrivers/src/Rm08Ssi.h`, `.pio`): only assembled and compiled. Frame layout inferred from the
+  **Update 2026-11-23: working on the bench** after crossing CLK and DATA in the lead to the LDB02 (the "cheating" wiring swaps them). `raw`/`fails` in `ENCODERS?` are the first thing to read if a port shows `valid:false`.
   owner's ESP32 sketch, clock edge assumed (SPI mode 2 style). Check: scope on `SSI_CLK` / `SSI1_DATA`, then `ENCODERS?` shows
   `valid:true` and an angle that follows the shaft. Requirement: at least 100 Hz per encoder (polled every 1 ms at 500 kHz).
 - [ ] **Orbis SPI mode** (`OrbisEncoder.h`): mode 1 is inferred. If readings are garbage try mode 3 / 0. CRC not checked.
 - [ ] **Soft stop** (GP16, closed loop = low = run) and **trigger polarity** both ways (GP14 in, GP15 out).
 - [ ] **TRIG_OUT power-up glitch**: the open-collector output floats until firmware starts; measure it.
 - [ ] **Two SPI devices on one MISO**: data sheets say Hi-Z when deselected; not measured.
-- [ ] **Second ADS122C04 address**: expected 0x41 (ADDR0 jumper bridged); boot-time I2C scan is the fallback.
+- [ ] **Second ADS122C04 address**: owner reports 0x40 and 0x44 (0x44 = ADDR1 bridged, not ADDR0); `Sensors.h` now uses 0x44. Confirm at boot; the I2C scan is the fallback.
 - [ ] **I2C over the gauge-board loom**: untested; check edges if the loom is lengthened.
 - [ ] **R14 (SBUS IN pull-down)** is left unfitted: check the idle level of `SBUS_IN_GPIO` with no receiver; if it floats, fit
   4.7 k (RP2350 erratum E9) rather than 10 k.

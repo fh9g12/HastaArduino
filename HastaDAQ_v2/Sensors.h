@@ -68,6 +68,13 @@ public:
 
     float adc1Mv() const { return latestAdc1Mv; }
     float adc2Mv() const { return latestAdc2Mv; }
+    // Engineering units (Nm, say): gain * mV + offset, per ADC. The values are set by the host (ADCCAL) and are
+    // not stored on the board: until they are sent, gain = 1 and offset = 0, so the "engineering" value equals the mV.
+    float adc1Eng() const { return adcGain[0] * latestAdc1Mv + adcOffset[0]; }
+    float adc2Eng() const { return adcGain[1] * latestAdc2Mv + adcOffset[1]; }
+    void setAdcCal(uint8_t adc, float gain, float offset) { if (adc < 2) { adcGain[adc] = gain; adcOffset[adc] = offset; } }
+    float adcGainOf(uint8_t adc) const { return adc < 2 ? adcGain[adc] : NAN; }
+    float adcOffsetOf(uint8_t adc) const { return adc < 2 ? adcOffset[adc] : NAN; }
     float accelX() const { return latestAccelX; }
     float accelY() const { return latestAccelY; }
     float accelZ() const { return latestAccelZ; }
@@ -76,8 +83,8 @@ public:
     float gyroZ() const { return latestGyroZ; }
 
 private:
-    static const uint8_t ADS1_I2C_ADDR = 0x40; // default, unmodified board
-    static const uint8_t ADS2_I2C_ADDR = 0x41; // UNCONFIRMED guess -- the boot scan below is the fallback
+    static const uint8_t ADS1_I2C_ADDR = 0x40; // default, no jumper bridged
+    static const uint8_t ADS2_I2C_ADDR = 0x44; // owner-confirmed (0x44 = ADDR1 bridged to VCC; the boot scan below is the fallback)
 
     bool beginAds(Adafruit_ADS122C04& ads, uint8_t addr, const char* label) {
         if (!ads.begin(addr)) {
@@ -127,6 +134,8 @@ private:
     bool ads1Ok = false, ads2Ok = false, imuOk = false;
 
     float latestAdc1Mv = 0.0f, latestAdc2Mv = 0.0f;
+    float adcGain[2] = { 1.0f, 1.0f };
+    float adcOffset[2] = { 0.0f, 0.0f };
     float latestAccelX = 0.0f, latestAccelY = 0.0f, latestAccelZ = 0.0f;
     float latestGyroX = 0.0f, latestGyroY = 0.0f, latestGyroZ = 0.0f;
 };

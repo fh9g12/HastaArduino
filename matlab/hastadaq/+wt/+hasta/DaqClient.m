@@ -60,8 +60,10 @@ classdef DaqClient < handle
 
     properties (Access = private)
         Conn   % tcpclient
+        InCall (1,1) logical = false   % true while a command is on the wire (see withRetries)
         ChanArraySupported = true   % false once an old board rejects an array CHANCONFIG
-        ControlSettings = struct()  % PID settings last sent from MATLAB (kp, ki, kd, targetDeg, outLimitDeg)
+        % PID settings last sent from MATLAB, per axis (kp, ki, kd, targetDeg, outLimitDeg)
+        ControlSettings = struct("pitch", struct(), "roll", struct(), "yaw", struct())
     end
 
     methods
@@ -124,9 +126,12 @@ classdef DaqClient < handle
             %   channel: a wt.hasta.HDCh member (Rudder, ElevR, ElevL,
             %   AilR, AilL). A firmware name string or 0-4 index also works.
             %   Options (all optional; omitted = unchanged):
-            %     excGain, ctrlGain (-1..1), trimDeg, chMin, chMax
+            %     excGain, ctrlGain, ctrlGainRoll, ctrlGainYaw (-1..1),
+            %     trimDeg, chMin, chMax
             %   Per-channel output is:
-            %     trimDeg + excGain*excitation + ctrlGain*controlOutput
+            %     trimDeg + excGain*excitation + ctrlGain*pitchOutput
+            %             + ctrlGainRoll*rollOutput + ctrlGainYaw*yawOutput
+            %   (ctrlGain is the pitch loop's gain, as before.)
             %
             %   hd.setChannel(wt.hasta.HDCh.ElevL, excGain=1, trimDeg=0)
             %
@@ -138,6 +143,8 @@ classdef DaqClient < handle
                 channel
                 opts.excGain (1,1) double = NaN
                 opts.ctrlGain (1,1) double = NaN
+                opts.ctrlGainRoll (1,1) double = NaN
+                opts.ctrlGainYaw (1,1) double = NaN
                 opts.trimDeg (1,1) double = NaN
                 opts.chMin (1,1) double = NaN
                 opts.chMax (1,1) double = NaN
@@ -185,10 +192,10 @@ classdef DaqClient < handle
             % together on the board so they start moving in the same SBUS
             % frame - separate commands would each cost a WiFi round trip
             % and the surfaces would start one after another.
-            body = struct("channel", {}, "trimDeg", {}, "excGain", {}, "ctrlGain", {});
+            body = struct("channel", {}, "trimDeg", {}, "excGain", {}, "ctrlGain", {}, "ctrlGainRoll", {}, "ctrlGainYaw", {});
             for k = 1:numel(surface)
                 body(k) = struct("channel", wt.hasta.DaqClient.channelId(surface(k)), ...
-                    "trimDeg", angleDeg(k), "excGain", 0, "ctrlGain", 0);
+                    "trimDeg", angleDeg(k), "excGain", 0, "ctrlGain", 0, "ctrlGainRoll", 0, "ctrlGainYaw", 0);
             end
             obj.sendChannelBodies(body);
         end
@@ -210,12 +217,14 @@ classdef DaqClient < handle
                 opts.trimDeg (1,:) double = NaN
                 opts.excGain (1,:) double = NaN
                 opts.ctrlGain (1,:) double = NaN
+                opts.ctrlGainRoll (1,:) double = NaN
+                opts.ctrlGainYaw (1,:) double = NaN
             end
             n = numel(surface);
-            names = ["trimDeg", "excGain", "ctrlGain"];
-            limits = [wt.hasta.DaqClient.MaxAngleDeg, 1, 1];
-            given = false(1, 3);
-            for i = 1:3
+            names = ["trimDeg", "excGain", "ctrlGain", "ctrlGainRoll", "ctrlGainYaw"];
+            limits = [wt.hasta.DaqClient.MaxAngleDeg, 1, 1, 1, 1];
+            given = false(1, numel(names));
+            for i = 1:numel(names)
                 v = opts.(names(i));
                 if isscalar(v) && isnan(v)
                     continue   % omitted
@@ -366,13 +375,21 @@ classdef DaqClient < handle
         % ---------------- elevator control loop ----------------
 
         function setControl(obj, opts)
-            %SETCONTROL Configure the PID control loop (error = encoder
-            %angle - targetDeg). Options (omitted = unchanged): Kp, Ki,
+            %SETCONTROL Configure a PID control loop (error = encoder
+            %angle - targetDeg). Options (omitted = unchanged): axis, Kp, Ki,
             %Kd, targetDeg, outLimitDeg, enabled.
             %
             %   hd.setControl(Kp=1, Ki=0, Kd=0, targetDeg=5, enabled=true)
+            %   hd.setControl(axis="roll", Kp=0.5, targetDeg=0)
+            %
+            %   axis: "pitch" (ENC1, the default), "roll" (ENC2) or "yaw"
+            %   (ENC3). Each loop drives the surfaces through that channel's
+            %   own gain: setChannel/setMix ctrlGain (pitch), ctrlGainRoll,
+            %   ctrlGainYaw. The three loops are independent. (Roll and yaw
+            %   need the v2 firmware with three loops.)
             arguments
                 obj
+                opts.axis (1,1) string {mustBeMember(opts.axis, ["pitch", "roll", "yaw"])} = "pitch"
                 opts.Kp (1,1) double = NaN
                 opts.Ki (1,1) double = NaN
                 opts.Kd (1,1) double = NaN
@@ -381,6 +398,7 @@ classdef DaqClient < handle
                 opts.enabled {mustBeScalarOrEmpty} = []
             end
             body = struct();
+            if opts.axis ~= "pitch", body.axis = char(opts.axis); end   % a pitch-only board never sees the field
             names = ["Kp","Ki","Kd","targetDeg","outLimitDeg"];
             wire = ["kp","ki","kd","targetDeg","outLimitDeg"];
             for i = 1:numel(names)
@@ -394,44 +412,76 @@ classdef DaqClient < handle
             obj.sendJson("CTRLCONFIG", body);
             % remember what the board accepted (never the on/off state)
             for field = string(fieldnames(body))'
-                if field ~= "enabled"
-                    obj.ControlSettings.(field) = body.(field);
+                if field ~= "enabled" && field ~= "axis"
+                    obj.ControlSettings.(opts.axis).(field) = body.(field);
                 end
             end
         end
 
-        function enableControl(obj)
-            %ENABLECONTROL Turn the PID loop on (moves the ctrlGain channels),
-            %keeping the settings you last gave setControl: Kp, Ki, Kd, the
-            %target and the output limit are sent again along with the
-            %enable, so a disable/enable cycle never changes them. If the
-            %board's own values had drifted from yours (it restarted, say)
-            %that is reported and your values are restored.
-            body = obj.ControlSettings;
+        function enableControl(obj, axis)
+            %ENABLECONTROL Turn a PID loop on (moves the channels with a
+            %ctrlGain for that axis), keeping the settings you last gave
+            %setControl: Kp, Ki, Kd, the target and the output limit are
+            %sent again along with the enable, so a disable/enable cycle
+            %never changes them. If the board's own values had drifted from
+            %yours (it restarted, say) that is reported and your values are
+            %restored. axis is "pitch" (default), "roll" or "yaw".
+            arguments
+                obj
+                axis (1,1) string {mustBeMember(axis, ["pitch", "roll", "yaw"])} = "pitch"
+            end
+            body = obj.ControlSettings.(axis);
             fields = string(fieldnames(body))';
             if ~isempty(fields)
-                board = obj.getControl();
+                board = obj.getControl(axis);
                 for field = fields
                     if abs(board.(field) - body.(field)) > 1e-4 * max(1, abs(body.(field)))
                         warning("DaqClient:controlSettingsLost", ...
-                            "The board's control settings (%s=%g) differ from the ones last set from MATLAB (%s=%g) - did the board restart? Re-applying yours.", ...
-                            field, board.(field), field, body.(field));
+                            "The board's %s control settings (%s=%g) differ from the ones last set from MATLAB (%s=%g) - did the board restart? Re-applying yours.", ...
+                            axis, field, board.(field), field, body.(field));
                         break
                     end
                 end
             end
             body.enabled = true;
+            if axis ~= "pitch", body.axis = char(axis); end
             obj.sendJson("CTRLCONFIG", body);
         end
 
-        function disableControl(obj)
-            %DISABLECONTROL Turn the PID loop off.
-            obj.sendJson("CTRLCONFIG", struct("enabled", false));
+        function disableControl(obj, axis)
+            %DISABLECONTROL Turn a PID loop off. axis is "pitch" (default),
+            %"roll", "yaw", or "all" (every loop; the roll and yaw ones need
+            %the three-loop firmware, a pitch-only board is only asked for pitch).
+            arguments
+                obj
+                axis (1,1) string {mustBeMember(axis, ["pitch", "roll", "yaw", "all"])} = "pitch"
+            end
+            if axis == "all"
+                obj.disableControl("pitch");
+                for a = ["roll", "yaw"]
+                    try
+                        obj.disableControl(a);
+                    catch ME
+                        if ~contains(ME.message, "ERR"), rethrow(ME), end   % older firmware: no such loop
+                    end
+                end
+                return
+            end
+            body = struct("enabled", false);
+            if axis ~= "pitch", body.axis = char(axis); end
+            obj.sendJson("CTRLCONFIG", body);
         end
 
-        function cfg = getControl(obj)
-            %GETCONTROL Return the PID config as a struct.
-            cfg = obj.queryJson("CTRLCONFIG?");
+        function cfg = getControl(obj, axis)
+            %GETCONTROL Return a PID loop's config as a struct (axis
+            %"pitch" by default, or "roll" / "yaw").
+            arguments
+                obj
+                axis (1,1) string {mustBeMember(axis, ["pitch", "roll", "yaw"])} = "pitch"
+            end
+            command = "CTRLCONFIG?";
+            if axis ~= "pitch", command = command + " " + axis; end
+            cfg = obj.queryJson(command);
         end
 
         % ---------------- free-to-pitch tests ----------------
@@ -637,27 +687,38 @@ classdef DaqClient < handle
             data = obj.withRetries("DATA?", true, @(~) obj.fetchData());
         end
 
-        function deg = getEncoderDeg(obj)
+        function deg = getEncoderDeg(obj, port)
             %GETENCODERDEG Return the current encoder angle in degrees
             %(latest reading on the board, no capture needed).
-            reply = obj.query("ENCODER?");
+            %   deg = hd.getEncoderDeg()      % ENC1, the control encoder
+            %   deg = hd.getEncoderDeg(4)     % ENC4 = SSI1 (v2 firmware); NaN if that port is empty
+            arguments
+                obj
+                port (1,1) double {mustBeInteger, mustBeInRange(port, 1, 5)} = 1
+            end
+            reply = obj.query(wt.hasta.DaqClient.withPort("ENCODER?", port));
             deg = str2double(reply);
-            if isnan(deg)
+            if isnan(deg) && ~strcmpi(reply, "nan")
                 error("DaqClient:badReply", "ENCODER? -> %s", reply);
             end
         end
 
-        function zeroEncoder(obj)
+        function zeroEncoder(obj, port)
             %ZEROENCODER Make the encoder's current position the new 0.
             %Software zero only: it's held in RAM on the board and lost on
             %reboot/reflash, so re-zero after each power-up. Errors if the
-            %PID loop is enabled (zeroing under it would step its error) -
-            %call disableControl() first.
-            reply = obj.query("ZERO");
+            %PID loop is enabled and port is 1 (zeroing under it would step
+            %its error) - call disableControl() first. port 1-5 (v2
+            %firmware; default ENC1).
+            arguments
+                obj
+                port (1,1) double {mustBeInteger, mustBeInRange(port, 1, 5)} = 1
+            end
+            reply = obj.query(wt.hasta.DaqClient.withPort("ZERO", port));
             wt.hasta.DaqClient.checkReply(reply, "ZERO");
         end
 
-        function offsetDeg = getEncoderZeroOffset(obj)
+        function offsetDeg = getEncoderZeroOffset(obj, port)
             %GETENCODERZEROOFFSET The raw encoder angle (0-360 deg) that
             %currently reads as 0. Call it once, right after zeroEncoder(),
             %and save the number: setEncoderZeroOffset puts the same zero
@@ -665,14 +726,18 @@ classdef DaqClient < handle
             %
             %   hd.zeroEncoder();                      % model at zero
             %   offset = hd.getEncoderZeroOffset();    % keep this
-            reply = obj.query("ZEROOFFSET?");
+            arguments
+                obj
+                port (1,1) double {mustBeInteger, mustBeInRange(port, 1, 5)} = 1
+            end
+            reply = obj.query(wt.hasta.DaqClient.withPort("ZEROOFFSET?", port));
             offsetDeg = str2double(reply);
             if isnan(offsetDeg)
                 error("DaqClient:badReply", "ZEROOFFSET? -> %s", reply);
             end
         end
 
-        function setEncoderZeroOffset(obj, offsetDeg)
+        function setEncoderZeroOffset(obj, offsetDeg, port)
             %SETENCODERZEROOFFSET Re-apply a zero saved from
             %getEncoderZeroOffset, instead of zeroing again.
             %
@@ -686,9 +751,180 @@ classdef DaqClient < handle
             arguments
                 obj
                 offsetDeg (1,1) double {mustBeFinite}
+                port (1,1) double {mustBeInteger, mustBeInRange(port, 1, 5)} = 1
             end
-            reply = obj.query("ZEROOFFSET " + sprintf("%.6f", offsetDeg));
+            text = "ZEROOFFSET " + sprintf("%.6f", offsetDeg);
+            if port ~= 1
+                text = text + "," + port;   % ZEROOFFSET <deg>,<port> (v2 firmware)
+            end
+            reply = obj.query(text);
             wt.hasta.DaqClient.checkReply(reply, "ZEROOFFSET");
+        end
+
+        % ---------------- v2 encoder ports ----------------
+
+        function ports = getEncoders(obj)
+            %GETENCODERS Status of all five encoder ports (ENCODERS?, v2
+            %firmware): a struct array with port (1-5), type ("none",
+            %"mt6835", "orbis", "orbis_mt", "rm08"), valid, and for a
+            %fitted port deg, warning, fails.
+            s = obj.queryJson("ENCODERS?");
+            raw = s.ports;
+            if isstruct(raw), raw = num2cell(raw); end   % jsondecode gives a cell when the entries differ in fields
+            ports = repmat(struct("port", 0, "type", "none", "valid", false, "invert", false, "deg", NaN, "warning", false, "fails", 0, "raw", ""), 1, numel(raw));
+            for k = 1:numel(raw)
+                for f = string(fieldnames(raw{k}))'
+                    ports(k).(f) = raw{k}.(f);
+                end
+                ports(k).type = string(ports(k).type);
+                ports(k).raw = string(ports(k).raw);
+            end
+        end
+
+        function setEncoderType(obj, port, type)
+            %SETENCODERTYPE Say what is plugged into an encoder port (v2
+            %firmware ENCCONFIG). Not saved: send it again after a reboot
+            %(or edit ENC_DEFAULT_TYPES in EncoderPorts.h).
+            %   Ports 1-3 (SPI): "none" | "mt6835" | "orbis" | "orbis_mt"
+            %   Ports 4-5 (SSI): "none" | "rm08"
+            %   The board answers ERR if the device gives no valid reading
+            %   straight away; the port stays configured and may come good.
+            arguments
+                obj
+                port (1,1) double {mustBeInteger, mustBeInRange(port, 1, 5)}
+                type (1,1) string {mustBeMember(type, ["none", "mt6835", "orbis", "orbis_mt", "rm08"])}
+            end
+            obj.sendJson("ENCCONFIG", struct("port", port, "type", char(type)));
+        end
+
+        function setEncoderInvert(obj, port, invert)
+            %SETENCODERINVERT Flip the sign of an encoder's angle (v2
+            %firmware ENCCONFIG "invert"), for one that turns the "wrong"
+            %way round. A saved zero offset stays valid. Not saved on the
+            %board: wt.hasta.BoardConfig keeps it on the PC and
+            %applyConfig sends it on connect. Refused while a control loop
+            %uses that encoder (it would flip the loop's feedback).
+            arguments
+                obj
+                port (1,1) double {mustBeInteger, mustBeInRange(port, 1, 5)}
+                invert (1,1) logical
+            end
+            obj.sendJson("ENCCONFIG", struct("port", port, "invert", invert));
+        end
+
+        % ---------------- strain-gauge calibration ----------------
+
+        function setStrainCal(obj, channel, gain, offset)
+            %SETSTRAINCAL Calibration for one strain-gauge ADC: the board
+            %reports gain * mV + offset as the engineering value (Nm, say)
+            %next to the raw mV, in every sample. Held in RAM on the board,
+            %so send it again after a reboot (applyConfig does).
+            %   hd.setStrainCal(1, 12.5, -0.3)    % ADC1: 12.5 Nm/mV, offset -0.3 Nm
+            %   hd.setStrainCal(2, 1, 0)          % the default: eng = mV
+            arguments
+                obj
+                channel (1,1) double {mustBeMember(channel, [1 2])}
+                gain (1,1) double {mustBeFinite}
+                offset (1,1) double {mustBeFinite}
+            end
+            obj.sendJson("ADCCAL", struct("channel", channel, "gain", gain, "offset", offset));
+        end
+
+        function cal = getStrainCal(obj)
+            %GETSTRAINCAL The board's calibration: a 2-row struct array
+            %with channel, gain, offset.
+            s = obj.queryJson("ADCCAL?");
+            raw = s.adc;
+            if iscell(raw), raw = [raw{:}]; end
+            cal = raw(:)';
+        end
+
+        % ---------------- stored configuration ----------------
+
+        function report = applyConfig(obj, cfg)
+            %APPLYCONFIG Send a wt.hasta.BoardConfig to the board: encoder
+            %orientations, saved zero offsets and the strain-gauge
+            %calibration. The board forgets all of these on a restart, so
+            %do this after every connect. Nothing moves.
+            %
+            %   cfg = wt.hasta.BoardConfig.load();
+            %   report = hd.applyConfig(cfg);
+            %
+            %   An encoder that is not fitted, or one a control loop is
+            %   using, cannot take a zero: it is skipped and listed in
+            %   report.Skipped with the board's reason. report.Applied lists
+            %   what went through.
+            arguments
+                obj
+                cfg (1,1) struct
+            end
+            report = struct("Applied", strings(1, 0), "Skipped", strings(1, 0));
+            fitted = false(1, 5);
+            legacy = false;
+            try
+                ports = obj.getEncoders();
+                fitted = [ports.type] ~= "none";
+            catch
+                % original firmware: no ENCODERS?, ENCCONFIG or ADCCAL -- only ENC1 and its zero exist
+                legacy = true;
+                fitted(1) = true;
+            end
+            for p = 1:5
+                label = "ENC" + p;
+                if legacy && p > 1, break, end
+                try
+                    if ~legacy && (cfg.invert(p) || fitted(p))
+                        obj.setEncoderInvert(p, cfg.invert(p));
+                        report.Applied(end+1) = label + " invert=" + string(cfg.invert(p));
+                    end
+                catch ME
+                    report.Skipped(end+1) = label + " orientation: " + obj.shortError(ME);
+                end
+                if ~isnan(cfg.zeroOffsetDeg(p))
+                    try
+                        obj.setEncoderZeroOffset(cfg.zeroOffsetDeg(p), p);
+                        report.Applied(end+1) = label + " zero " + sprintf("%.4f", cfg.zeroOffsetDeg(p));
+                    catch ME
+                        report.Skipped(end+1) = label + " zero: " + obj.shortError(ME);
+                    end
+                end
+            end
+            for c = 1:2
+                if legacy, break, end
+                try
+                    obj.setStrainCal(c, cfg.adcGain(c), cfg.adcOffset(c));
+                    report.Applied(end+1) = sprintf("ADC%d gain %g offset %g", c, cfg.adcGain(c), cfg.adcOffset(c));
+                catch ME
+                    report.Skipped(end+1) = sprintf("ADC%d calibration: %s", c, obj.shortError(ME));
+                end
+            end
+        end
+
+        % ---------------- v2 soft stop ----------------
+
+        function s = getSoftStop(obj)
+            %GETSOFTSTOP Soft-stop state (v2 firmware): struct with enabled,
+            %stopped (loop open, or still settling after boot), pinHigh, stopCount.
+            s = obj.queryJson("SOFTSTOP?");
+        end
+
+        function setSoftStopEnabled(obj, enabled)
+            %SETSOFTSTOPENABLED false = ignore the soft-stop input (bench
+            %rig with no loop fitted); true = honour it. Not saved: the
+            %board starts enabled after every reboot.
+            arguments
+                obj
+                enabled (1,1) logical
+            end
+            obj.sendJson("SOFTSTOPCONFIG", struct("enabled", enabled));
+        end
+
+        function abort(obj)
+            %ABORT Halt and disarm the excitation now (v2 firmware), the
+            %same as the soft stop. Trim, the control loop, SBUS and any
+            %capture keep running.
+            reply = obj.query("ABORT");
+            wt.hasta.DaqClient.checkReply(reply, "ABORT");
         end
 
         % ---------------- trigger I/O ----------------
@@ -742,6 +978,15 @@ classdef DaqClient < handle
     end
 
     methods (Access = private)
+        function endCall(obj)
+            obj.InCall = false;
+        end
+
+        function s = shortError(~, ME)
+            %SHORTERROR First line of an error message, for the applyConfig report.
+            s = extractBefore(string(ME.message) + newline, newline);
+        end
+
         function flushInput(obj)
             %FLUSHINPUT Drop stale bytes (e.g. from an earlier timeout) so
             %a reply can't be matched to the wrong command.
@@ -781,7 +1026,15 @@ classdef DaqClient < handle
         function connect(obj)
             %CONNECT (Re)open the TCP connection to the board.
             obj.Conn = [];   % drop any old connection first
-            obj.Conn = tcpclient(obj.BoardIP, obj.Port, "Timeout", obj.TimeoutS);
+            % ConnectTimeout stops a powered-off board hanging MATLAB for the OS
+            % TCP timeout (tens of seconds); older releases lack the option.
+            try
+                obj.Conn = tcpclient(obj.BoardIP, obj.Port, "Timeout", obj.TimeoutS, ...
+                    "ConnectTimeout", min(obj.TimeoutS, 3));
+            catch ME
+                if ~contains(ME.message, "ConnectTimeout"), rethrow(ME), end
+                obj.Conn = tcpclient(obj.BoardIP, obj.Port, "Timeout", obj.TimeoutS);
+            end
             configureTerminator(obj.Conn, "LF");
         end
 
@@ -806,6 +1059,15 @@ classdef DaqClient < handle
             %Errors the client raises itself (DaqClient:* other than
             %noReply, e.g. a malformed reply) are not retried. If retriable
             %is false there is only the one attempt.
+            % One command on the socket at a time. A GUI timer can fire while a
+            % button's command is waiting for its reply; if both used the socket
+            % the replies would be swapped or cut in half (flushInput would eat the
+            % start of the other's reply).
+            if obj.InCall
+                error("DaqClient:busy", "%s: another command is still in progress - try again.", label);
+            end
+            obj.InCall = true;
+            guard = onCleanup(@() obj.endCall());
             lastMsg = "";
             for attempt = 1:obj.MaxAttempts
                 try
@@ -954,12 +1216,22 @@ classdef DaqClient < handle
             %   "none"   - anything else: one attempt only
             word = extractBefore(string(command) + " ", " ");
             if endsWith(word, "?") || any(word == ["CHANCONFIG", "EXCITE", "CTRLCONFIG", ...
-                    "TRIGCONFIG", "UDPCONFIG", "ARM", "ZERO", "ZEROOFFSET"])
+                    "TRIGCONFIG", "UDPCONFIG", "ARM", "ZERO", "ZEROOFFSET", ...
+                    "ENCCONFIG", "SOFTSTOPCONFIG", "ABORT", "ADCCAL"])
                 mode = "repeat";
             elseif any(word == ["RUN", "FIRE"])
                 mode = "verify";
             else
                 mode = "none";
+            end
+        end
+
+        function text = withPort(command, port)
+            %WITHPORT Append the port argument only when it is not ENC1, so
+            %the original single-encoder firmware still understands it.
+            text = string(command);
+            if port ~= 1
+                text = text + " " + port;
             end
         end
 
@@ -992,7 +1264,7 @@ classdef DaqClient < handle
                     body.(names{i}) = v;
                 end
             end
-            for g = ["excGain", "ctrlGain"]
+            for g = ["excGain", "ctrlGain", "ctrlGainRoll", "ctrlGainYaw"]
                 if isfield(body, g) && abs(body.(g)) > 1
                     error("DaqClient:badGain", "%s must be within [-1, 1].", g);
                 end

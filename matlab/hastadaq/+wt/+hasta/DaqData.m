@@ -35,6 +35,15 @@ classdef DaqData
         % empty (0 x 4) for data from the original firmware.
         EncoderExtraDeg (:,4) double = zeros(0, 4)
 
+        % Strain-gauge values in engineering units (gain * mV + offset, set with
+        % hd.setStrainCal), and the roll and yaw PID outputs (ControlOutputDeg is
+        % the pitch loop). Only the 100-byte-sample firmware sends these; they
+        % stay empty for older data.
+        Adc1Eng (:,1) double = double.empty(0, 1)
+        Adc2Eng (:,1) double = double.empty(0, 1)
+        ControlRollDeg (:,1) double = double.empty(0, 1)
+        ControlYawDeg (:,1) double = double.empty(0, 1)
+
         % Commanded angle of each servo (deg from centre).
         RUDDER_Angle (:,1) double = double.empty(0, 1)
         ELEV_R_Angle (:,1) double = double.empty(0, 1)
@@ -68,6 +77,11 @@ classdef DaqData
             % HastaDAQ v2 firmware appends four more floats (ENC2..ENC5)
             % after the servo angles; the original firmware does not.
             numExtra = 0;
+            hasCal = false;   % v2.1 firmware: four more floats after ENC2..ENC5 (calibrated gauges, roll/yaw PID)
+            if numChannels == numel(surfaces) + wt.hasta.DaqData.NumExtraEncoders + 4
+                hasCal = true;
+                numChannels = numChannels - 4;
+            end
             if numChannels == numel(surfaces) + wt.hasta.DaqData.NumExtraEncoders
                 numExtra = wt.hasta.DaqData.NumExtraEncoders;
                 numChannels = numChannels - numExtra;
@@ -100,6 +114,14 @@ classdef DaqData
             end
             if numExtra > 0
                 obj.EncoderExtraDeg = reshape(field(49 + 4*numChannels, numExtra), numExtra, n)';
+            end
+            if hasCal
+                base = 49 + 4*numChannels + 4*numExtra;
+                cal = reshape(field(base, 4), 4, n)';
+                obj.Adc1Eng = cal(:, 1);
+                obj.Adc2Eng = cal(:, 2);
+                obj.ControlRollDeg = cal(:, 3);
+                obj.ControlYawDeg = cal(:, 4);
             end
         end
     end
@@ -188,6 +210,12 @@ classdef DaqData
                 T.Enc3Deg = obj.EncoderExtraDeg(:, 2);
                 T.Enc4Deg = obj.EncoderExtraDeg(:, 3);   % SSI1 (RM08)
                 T.Enc5Deg = obj.EncoderExtraDeg(:, 4);   % SSI2 (RM08)
+            end
+            if ~isempty(obj.Adc1Eng)
+                T.Adc1Eng = obj.Adc1Eng;
+                T.Adc2Eng = obj.Adc2Eng;
+                T.ControlRollDeg = obj.ControlRollDeg;
+                T.ControlYawDeg = obj.ControlYawDeg;
             end
         end
     end

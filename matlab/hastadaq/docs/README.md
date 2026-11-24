@@ -35,6 +35,9 @@ matlab/hastadaq/
     DaqClient.m          talks to the board; the only code that does   (handle class)
     DaqData.m            one capture: a property per signal and per servo angle   (value class)
     HDCh.m               enum of the five surfaces; order = servo-angle columns
+    DaqGui.m             the test panel (see "Test panel (GUI)")
+    UdpStream.m          receives the board's UDP telemetry into a ring buffer (handle class)
+    localIpFor.m         this PC's IPv4 address on the board's network (for UDPCONFIG)
     MetaData.m           context for one test point
     ModelConfig.m        model setup: tank type / diameter / fuel mass
     getLastZeroRun.m     newest zero-run file in data/
@@ -49,6 +52,7 @@ matlab/hastadaq/
   +wt/+runNum/           get, set, increment : the run number
   +scripts/              tunnel test scripts
   controlStepResponseTest.m   standalone controller step-response tuning
+  tools/FakeBoard.m      a stand-in v2 board (TCP + UDP) for testing with no hardware
   tools/exportTurbulenceProfile.m   bakes the turbulence record into the firmware (HastaDrivers/src/TurbulenceProfile.h)
   docs/README.md         this file
 ```
@@ -132,6 +136,25 @@ s.meta(2).Parameters.Excitation.freqHz                  % the test point's setti
 s.meta(2).ZeroRun                                       % the zero-run file for post-processing
 ```
 
+## Test panel (GUI)
+
+`wt.hasta.DaqGui("<board IP>")` opens a panel for bench-testing the v2 board; it is the quickest way to check each function after flashing.
+
+1. Type the board IP and press **Connect**. Press **Auto PC IP** if the PC address is wrong (it must be on the board's network; the board sends UDP to it).
+2. Press **Start stream**: the board sends every sample to the PC over UDP (`UDPCONFIG`) and the **Live** tab plots all encoders, servo angles, strain bridges, IMU, excitation and controller output. The stream rate is limited by the board's loop and the WiFi, so compare the "samples/s" figure with the rate you asked for.
+3. **Encoders** tab: set what is plugged into each port, tick **Invert** for an encoder that turns the wrong way round (sent at once and saved), zero any port, read or re-apply its raw zero offset, and **Save zero** to keep a port's zero in the config file (asks first if it would replace a different saved value).
+4. **Servos** tab: set one surface to an angle, or centre all. **Control & Excite**: pick the loop (pitch ENC1, roll ENC2, yaw ENC3) and set its Kp/Ki/Kd, target and output limit, enable or disable it, and set how much of each loop each surface gets (the gain table); also the excitation waveform and which surfaces follow it, and the soft stop (status, enable, **ABORT**). **Strain gauges**: gain, offset and units per ADC (calibrated = gain x mV + offset), Apply to the board, Save to the config file. **Capture**: `RUN` / `ARM` / `FIRE`; the capture is fetched and plotted when it finishes and can be saved as a `.mat` (a `DaqData` called `data`). Trigger-out pulse and trigger-in edge are on the same tab. **Log** lists every command and error.
+
+**Safety.** Anything that can move a surface (Set, Centre all, Enable controller, ARM excitation, RUN or FIRE with an excitation armed) is refused until **Area clear, servos may move** is ticked. **ABORT** is always available. The panel only talks to the board when you press a button, apart from a status read twice a second.
+
+**Saved config (zeros, orientation, strain calibration).** The board forgets all of these when it restarts, so `wt.hasta.BoardConfig` keeps them on the PC and `hd.applyConfig(cfg)` sends them; the GUI does that every time you Connect (the **Re-send saved config** button repeats it). The config is a JSON file, by default `matlab/hastadaq/config/hastadaq_config.json` in the repository (so git keeps its history; move it with `wt.hasta.BoardConfig.setFilePath(path)`), with a copy in a MATLAB preference (`wt` / `hastaBoardConfig`). Each save keeps the previous file next to it as `hastadaq_config.json.bak`. `wt.hasta.BoardConfig.load()` reads the file, falls back to the preference if the file is missing, and picks up an ENC1 zero from the older `wt/encoderZero` preference if the config has none. From a script: `cfg = wt.hasta.BoardConfig.load(); cfg.invert([1 2 4]) = true; wt.hasta.BoardConfig.save(cfg); hd.applyConfig(cfg);`. `wt.hasta.encoderZero.set` (used by `scripts.ZeroEncoderRun`) now writes the config as well as the old preference.
+
+**Three control loops.** `hd.setControl(axis="roll", Kp=..., targetDeg=...)`, `hd.enableControl("roll")`, `hd.disableControl("all")`, `hd.getControl("yaw")` (axis defaults to "pitch", so existing scripts are unchanged). A surface's output is `trimDeg + excGain*excitation + ctrlGain*pitchLoop + ctrlGainRoll*rollLoop + ctrlGainYaw*yawLoop` (`setChannel` / `setMix` take all three gains). Samples carry the roll and yaw loop outputs as `ControlRollDeg` / `ControlYawDeg` (`ControlOutputDeg` stays the pitch loop) and the gauges as `Adc1Eng` / `Adc2Eng` (calibrated) next to `Adc1Mv` / `Adc2Mv`.
+
+`wt.hasta.UdpStream` is the receiver on its own, for scripts: `us = wt.hasta.UdpStream(5026); hd.setUdp(ip=wt.hasta.localIpFor(hd.BoardIP), port=us.Port, rateHz=50, enabled=true); us.poll(); d = us.recent(10);` (`d` is a `DaqData`).
+
+The panel is checked only against `tools/FakeBoard.m` (add `tools` to the path, `fb = FakeBoard();`, then open the panel on `"127.0.0.1"`); it has not been run against a live board.
+
 ## DaqClient reference
 
 `hd = wt.hasta.DaqClient(boardIP, port=5025, timeoutS=20)`. Public settings: `TimeoutS` (reply timeout, default 20 s), `MaxAttempts` (default 5); read-only: `ReconnectCount`, `LastHealth`, `BoardIP`, `Port`; constant `MaxAngleDeg` (48.06). Options not given are **left unchanged** on the board.
@@ -152,10 +175,12 @@ s.meta(2).ZeroRun                                       % the zero-run file for 
 | `capture(durationS, sampleHz=100)` | `DaqData` | `run` + `waitForDone` + `readData` |
 | `openLoopAtEquilibrium(eq, surfaces=, excGain=0)` | trims used | trims = mean elevator angles in `eq`, sent with `ctrlGain=0` in one command, then the controller is disabled |
 | `run`, `arm`, `fire`, `getStatus`, `waitForDone(timeoutS=60)`, `readData` | status struct: `state` (`ARMED/CAPTURING/DONE`), `elapsedS`, `durationS`, `nSamples` | the low-level capture steps |
-| `getEncoderDeg`, `zeroEncoder` | | `zeroEncoder` is refused (error) while the controller is on |
-| `getEncoderZeroOffset`, `setEncoderZeroOffset(deg)` | raw angle (0-360) that reads as 0 | see [run state](#saved-files-and-run-state) |
+| `getEncoderDeg([port])`, `zeroEncoder([port])` | `port` 1-5 (default 1 = ENC1, the control encoder); NaN for an empty port | v2 firmware for ports 2-5. `zeroEncoder` on port 1 is refused (error) while the controller is on |
+| `getEncoderZeroOffset([port])`, `setEncoderZeroOffset(deg, [port])` | raw angle (0-360) that reads as 0 | see [run state](#saved-files-and-run-state) |
+| `getEncoders`, `setEncoderType(port, type)` | struct array (`port`, `type`, `valid`, `deg`, `warning`, `fails`); `type` = `"none" \| "mt6835" \| "orbis" \| "orbis_mt" \| "rm08"` | v2 firmware (`ENCODERS?`, `ENCCONFIG`). Ports 1-3 are SPI, 4-5 the SSI (RM08) ports. Not saved on the board: send again after a reboot |
+| `getSoftStop`, `setSoftStopEnabled(tf)`, `abort` | struct `enabled`, `stopped`, `pinHigh`, `stopCount` | v2 firmware. `setSoftStopEnabled(false)` is for a bench rig with no loop fitted; `abort` halts and disarms the excitation |
 | `setTrigger(outPulseMs=, inEdge=)`, `getTrigger` | `inEdge` = `"rising" \| "falling"` | external trigger in/out |
-| `setUdp(ip=, port=, rateHz=, enabled=)`, `getUdp` | | configures the stream; receiving it is up to you (`udpport`) |
+| `setUdp(ip=, port=, rateHz=, enabled=)`, `getUdp` | | configures the stream; receive it with `wt.hasta.UdpStream` (see [the test panel](#test-panel-gui)) |
 
 **Robustness built in.** Each command is sent as one write. If the board doesn't reply within `TimeoutS` the client reconnects and tries again, up to `MaxAttempts`; the final failure is `DaqClient:noReply`. Queries and settings are simply resent. `run` and `fire` are *not* blindly resent: the client asks `STATUS?` first and only resends if the board isn't already capturing (`fire` refuses to guess when the board is idle: `DaqClient:unverified`). A board `ERR` reply is raised at once as `DaqClient:boardError` and never retried.
 

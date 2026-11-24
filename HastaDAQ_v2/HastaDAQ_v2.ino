@@ -24,7 +24,10 @@
 //     TRIGCONFIG and the pulse polarity still mean what the CABLE does.
 //   - DATA?/UDP samples gain four appended floats (ENC2..ENC5 angles, NaN
 //     if not fitted; ENC4/ENC5 are the SSI ports): 84 bytes per sample with
-//     5 channels, vs 68.
+//     5 channels, vs 68. Four more follow (adc1Eng, adc2Eng, roll and yaw PID
+//     outputs): 100 bytes in all.
+//   - Three control loops (pitch ENC1, roll ENC2, yaw ENC3), per-encoder
+//     orientation (ENCCONFIG invert) and strain-gauge calibration (ADCCAL).
 //   - *IDN? reports HastaDAQ-v2.
 //   NOT compiled-for-hardware-tested yet: the Orbis SPI mode, the soft-stop
 //   and the inverted trigger paths need a bench check on the new board.
@@ -130,9 +133,19 @@
 //                     this -- see TRIGGERING above, NOT "is it running
 //                     right now", that's EXCITE?'s read-only "active")}
 //   EXCITE?        -> JSON reply (includes read-only "active")
-//   CTRLCONFIG     -> JSON: {"kp":..,"ki":..,"kd":..,"targetDeg":..,
+//   CTRLCONFIG     -> JSON: {"axis":"pitch"|"roll"|"yaw" (default pitch),
+//                     "kp":..,"ki":..,"kd":..,"targetDeg":..,
 //                     "outLimitDeg":..,"enabled":true|false}
-//   CTRLCONFIG?    -> JSON reply
+//                     Three independent loops: pitch uses ENC1, roll ENC2, yaw
+//                     ENC3. Each is mixed into every servo by that channel's own
+//                     gain (CHANCONFIG ctrlGain = pitch, ctrlGainRoll, ctrlGainYaw).
+//                     A loop whose encoder is missing/invalid outputs 0. Enabling
+//                     one whose encoder port is empty is refused.
+//   CTRLCONFIG? [axis] -> JSON reply (default pitch)
+//   ADCCAL         -> JSON: {"channel":1|2,"gain":..,"offset":..}: strain gauge
+//                     engineering value = gain * mV + offset (RAM only; the host
+//                     sends it on connect). Default gain 1, offset 0.
+//   ADCCAL?        -> JSON: {"adc":[{"channel":1,"gain":..,"offset":..},...]}
 //   RUN            -> JSON: {"durationS":..,"sampleHz":..} -- ARM then
 //                     immediately trigger. Non-blocking -- replies "OK"
 //                     right away, poll STATUS?/DATA? for the result.
@@ -149,9 +162,14 @@
 //                     (ENC1..ENC5; 4 and 5 are the SSI ports), default 1;
 //                     "nan" if that port is empty.
 //   ENCODERS?      -> JSON: {"ports":[{"port":1,"type":"mt6835","valid":true,
-//                     "deg":..,"warning":false,"fails":0},...]}
+//                     "deg":..,"warning":false,"fails":0},...]} (SSI ports 4-5
+//                     also carry "raw":"0x........", the last frame as received)
 //   ENCCONFIG      -> JSON: {"port":1-5,"type":"none"|"mt6835"|"orbis"|
-//                     "orbis_mt"|"rm08"} -- what is plugged into a port
+//                     "orbis_mt"|"rm08","invert":true|false} -- what is plugged into a port;
+//                     type and invert are each optional (at least one). invert flips the sign
+//                     of the reported angle, for an encoder that turns the wrong way round (a
+//                     stored zero offset stays valid). RAM only; refused while a control loop
+//                     uses that encoder.
 //                     ("orbis_mt" = multi-turn part). Ports 1-3 are SPI and
 //                     take none|mt6835|orbis|orbis_mt; ports 4-5 are SSI and
 //                     take none|rm08. ENC1 cannot be changed while the
@@ -196,9 +214,9 @@
 //   - I2C0 (GP4/GP5, default Wire pins) goes to the IMU header and to a
 //     4-wire loom (GND, +5V, SDA, SCL) to the separate strain-gauge board,
 //     which holds both ADS122C04s on its own 3.3 V regulator (the ADS
-//     breakouts supply the pull-ups). Second ADS122C04's address is UNCONFIRMED -- Sensors.h
+//     breakouts supply the pull-ups). Second ADS122C04 is at 0x44 (first 0x40); Sensors.h
 //     falls back to a boot-time I2C scan if it doesn't answer at the
-//     guessed 0x41.
+//     owner-set 0x44.
 //   - Trigger IN: GP14 (opto, board pulls it up, falls when the cable goes
 //     high). Trigger OUT: GP15 (open-collector NPN, GPIO high = line low).
 //   - SBUS IN: GP1 (UART0 RX, Serial1) from an RC receiver, for a pass-through
@@ -222,6 +240,10 @@
 // bug at just 13 with the default 8-bit hash (see docs/README.md).
 #define SCPI_HASH_TYPE uint16_t
 #define SCPI_MAX_COMMANDS 32
+// The parser also keeps every distinct command KEYWORD in a table of SCPI_MAX_TOKENS (default 15); keywords past
+// that are silently never registered, so those commands get no reply at all. The v2 sketch uses 20 (ENCODERS,
+// ENCCONFIG, SOFTSTOP, SOFTSTOPCONFIG and ABORT were the ones lost at 15).
+#define SCPI_MAX_TOKENS 40
 #include <Vrekrer_scpi_parser.h>
 #include <ArduinoJson.h>
 #include <ExcitationGenerator.h>
@@ -265,13 +287,31 @@ const uint8_t SOFTSTOP_PIN = 16;
 SensorHub sensors;
 ChannelMixer channelMixer;
 ExcitationGenerator exciter;
-PidController elevatorPid;
 CaptureManager capture;
 UdpStreamer udpStreamer;
 TriggerIO triggerIO;
 SoftStop softStop;
 
-bool ctrlEnabled = false;
+// ---- the three control loops: pitch, roll, yaw (ChannelMixer.h NUM_AXES) ----
+// Each is a PID on its own encoder port; their outputs are mixed into every channel by that channel's per-axis
+// ctrlGain. A loop whose encoder is missing or not reading validly outputs 0 (and is reset, so it restarts cleanly).
+const uint8_t AXIS_PORT[NUM_AXES] = { 0, 1, 2 };                  // ENC1, ENC2, ENC3 (0-based port index)
+const char* const AXIS_NAME[NUM_AXES] = { "pitch", "roll", "yaw" };
+PidController axisPid[NUM_AXES];
+bool axisEnabled[NUM_AXES] = { false, false, false };
+
+// Axis index from a name (case-insensitive), -1 if unknown.
+int axisFromName(const String& name) {
+    for (uint8_t a = 0; a < NUM_AXES; a++) if (name.equalsIgnoreCase(AXIS_NAME[a])) return a;
+    return -1;
+}
+
+// True if a running control loop uses this encoder port (0-based). Zeroing, re-orienting or reconfiguring it then would
+// step or flip that loop's feedback, so the SCPI layer refuses.
+bool portUnderControl(int port) {
+    for (uint8_t a = 0; a < NUM_AXES; a++) if (axisEnabled[a] && AXIS_PORT[a] == port) return true;
+    return false;
+}
 
 // ---- link diagnostics, reported by SYS? and the Serial log ----
 uint32_t connectCount = 0;      // SCPI clients accepted
@@ -281,16 +321,20 @@ uint32_t maxLoopUs = 0;         // longest loop() since SYS? was last read
 bool clientWasConnected = false;
 const char* resetReasonName = "unknown";
 
-HastaDaqSample buildLiveSample(float excitationValue, float controlOutputDeg) {
+HastaDaqSample buildLiveSample(float excitationValue, const float* controlOutputDeg) {
     HastaDaqSample s;
     s.tUs = 0; // overwritten by CaptureManager/UdpStreamer, whichever consumes it
     s.adc1Mv = sensors.adc1Mv();
     s.adc2Mv = sensors.adc2Mv();
+    s.adc1Eng = sensors.adc1Eng();
+    s.adc2Eng = sensors.adc2Eng();
     s.encoderDeg = sensors.encoderDeg();
     s.accelX = sensors.accelX(); s.accelY = sensors.accelY(); s.accelZ = sensors.accelZ();
     s.gyroX = sensors.gyroX(); s.gyroY = sensors.gyroY(); s.gyroZ = sensors.gyroZ();
     s.excitationDeg = excitationValue;
-    s.controlOutputDeg = controlOutputDeg;
+    s.controlOutputDeg = controlOutputDeg[0]; // pitch
+    s.controlRollDeg = controlOutputDeg[1];
+    s.controlYawDeg = controlOutputDeg[2];
     for (uint8_t i = 0; i < NUM_CHANNELS; i++) s.servoDeg[i] = channelMixer.lastCommandedDeg(i);
     for (uint8_t k = 0; k < NUM_EXTRA_ENCODERS; k++) s.encExtraDeg[k] = sensors.encoderDegPort(k + 1); // ENC2..ENC5
     return s;
@@ -333,7 +377,9 @@ const __FlashStringHelper* parseChanUpdate(JsonVariantConst cfg, ChanUpdate& u) 
     }
     u.ch = ch;
     u.excGain = cfg["excGain"] | channelMixer.excGain(ch);
-    u.ctrlGain = cfg["ctrlGain"] | channelMixer.ctrlGain(ch);
+    u.ctrlGain[0] = cfg["ctrlGain"] | channelMixer.ctrlGain(ch, 0);          // pitch (the original name, kept)
+    u.ctrlGain[1] = cfg["ctrlGainRoll"] | channelMixer.ctrlGain(ch, 1);
+    u.ctrlGain[2] = cfg["ctrlGainYaw"] | channelMixer.ctrlGain(ch, 2);
     u.trimDeg = cfg["trimDeg"] | channelMixer.trimDeg(ch);
     u.chMin = cfg["chMin"] | channelMixer.chMin(ch);
     u.chMax = cfg["chMax"] | channelMixer.chMax(ch);
@@ -375,7 +421,7 @@ void SetChanConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     for (size_t i = 0; i < count; i++) {
         const ChanUpdate& u = updates[i];
         channelMixer.setExcGain(u.ch, u.excGain);
-        channelMixer.setCtrlGain(u.ch, u.ctrlGain);
+        for (uint8_t a = 0; a < NUM_AXES; a++) channelMixer.setCtrlGain(u.ch, u.ctrlGain[a], a);
         channelMixer.setTrimDeg(u.ch, u.trimDeg);
         channelMixer.setChannelRange(u.ch, u.chMin, u.chMax); // clamped to 64..1984 (920..2120 us)
     }
@@ -400,7 +446,9 @@ void GetChanConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     doc["channel"] = ch;
     doc["name"] = CHANNEL_DEFS[ch].name;
     doc["excGain"] = channelMixer.excGain(ch);
-    doc["ctrlGain"] = channelMixer.ctrlGain(ch);
+    doc["ctrlGain"] = channelMixer.ctrlGain(ch, 0);
+    doc["ctrlGainRoll"] = channelMixer.ctrlGain(ch, 1);
+    doc["ctrlGainYaw"] = channelMixer.ctrlGain(ch, 2);
     doc["trimDeg"] = channelMixer.trimDeg(ch);
     doc["chMin"] = channelMixer.chMin(ch);
     doc["chMax"] = channelMixer.chMax(ch);
@@ -503,28 +551,60 @@ void SetCtrlConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
         return;
     }
 
-    float kp = doc["kp"] | elevatorPid.kp();
-    float ki = doc["ki"] | elevatorPid.ki();
-    float kd = doc["kd"] | elevatorPid.kd();
-    elevatorPid.setGains(kp, ki, kd);
-    elevatorPid.setTarget(doc["targetDeg"] | elevatorPid.target());
-    elevatorPid.setOutputLimit(doc["outLimitDeg"] | elevatorPid.outputLimit());
+    // which loop: "axis":"pitch"|"roll"|"yaw" (omitted = pitch, as before the roll and yaw loops existed)
+    int a = 0;
+    if (doc["axis"].is<const char*>()) {
+        a = axisFromName(String(doc["axis"].as<const char*>()));
+        if (a < 0) {
+            interface.println(F("ERR axis must be pitch|roll|yaw"));
+            return;
+        }
+    }
+    PidController& pid = axisPid[a];
 
-    bool enable = doc["enabled"] | ctrlEnabled;
-    if (enable && !ctrlEnabled) elevatorPid.reset(); // clear stale integral/dt on the off->on transition
-    ctrlEnabled = enable;
+    bool enable = doc["enabled"] | axisEnabled[a];
+    if (enable && !sensors.encoderPorts().active(AXIS_PORT[a])) {
+        interface.print(F("ERR the "));
+        interface.print(AXIS_NAME[a]);
+        interface.print(F(" loop uses ENC"));
+        interface.print(AXIS_PORT[a] + 1);
+        interface.println(F(", which has no encoder configured (ENCCONFIG)"));
+        return;
+    }
+
+    float kp = doc["kp"] | pid.kp();
+    float ki = doc["ki"] | pid.ki();
+    float kd = doc["kd"] | pid.kd();
+    pid.setGains(kp, ki, kd);
+    pid.setTarget(doc["targetDeg"] | pid.target());
+    pid.setOutputLimit(doc["outLimitDeg"] | pid.outputLimit());
+
+    if (enable && !axisEnabled[a]) pid.reset(); // clear stale integral/dt on the off->on transition
+    axisEnabled[a] = enable;
 
     interface.println(F("OK"));
 }
 
+// CTRLCONFIG? [pitch|roll|yaw] -- default pitch.
 void GetCtrlConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
+    int a = 0;
+    if (parameters.Size() >= 1) {
+        a = axisFromName(String(parameters[0]));
+        if (a < 0) {
+            interface.println(F("ERR axis must be pitch|roll|yaw"));
+            return;
+        }
+    }
+    const PidController& pid = axisPid[a];
     JsonDocument doc;
-    doc["kp"] = elevatorPid.kp();
-    doc["ki"] = elevatorPid.ki();
-    doc["kd"] = elevatorPid.kd();
-    doc["targetDeg"] = elevatorPid.target();
-    doc["outLimitDeg"] = elevatorPid.outputLimit();
-    doc["enabled"] = ctrlEnabled;
+    doc["axis"] = AXIS_NAME[a];
+    doc["port"] = AXIS_PORT[a] + 1;
+    doc["kp"] = pid.kp();
+    doc["ki"] = pid.ki();
+    doc["kd"] = pid.kd();
+    doc["targetDeg"] = pid.target();
+    doc["outLimitDeg"] = pid.outputLimit();
+    doc["enabled"] = axisEnabled[a];
     serializeJson(doc, interface);
     interface.println();
 }
@@ -629,10 +709,16 @@ void GetEncoders(SCPI_C commands, SCPI_P parameters, Stream& interface) {
         o["port"] = i + 1;
         o["type"] = EncoderPorts::typeName(ports.type(i));
         o["valid"] = ports.valid(i);
+        o["invert"] = ports.invert(i);
         if (ports.active(i)) {
             o["deg"] = ports.angleDeg(i);
             o["warning"] = ports.warning(i);
             o["fails"] = ports.failCount(i);
+            if (ports.hasRaw(i)) { // SSI frame, or the Orbis 16-bit word (b1 = error, b0 = warning, both active low)
+                char buf[11];
+                snprintf(buf, sizeof buf, "0x%08lX", (unsigned long)ports.rawFrame(i));
+                o["raw"] = String(buf); // the last SSI frame as received: shows what is on the data line
+            }
         }
     }
     serializeJson(doc, interface);
@@ -653,21 +739,75 @@ void SetEncConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
         interface.println(F("ERR port must be 1-5 (ENC1..ENC5)"));
         return;
     }
-    EncType type;
-    if (!EncoderPorts::typeFromName(String(doc["type"] | ""), type)) {
-        interface.println(F("ERR type must be none|mt6835|orbis|orbis_mt|rm08"));
+    // "type" and "invert" are each optional, but at least one must be given. Everything is checked before anything
+    // is applied.
+    const bool haveType = doc["type"].is<const char*>();
+    const bool haveInvert = doc["invert"].is<bool>();
+    if (!haveType && !haveInvert) {
+        interface.println(F("ERR give \"type\" and/or \"invert\""));
         return;
     }
-    if (!EncoderPorts::typeAllowed(port - 1, type)) {
-        interface.println(F("ERR ports 1-3 (SPI) take none|mt6835|orbis|orbis_mt; ports 4-5 (SSI) take none|rm08"));
+    EncType type = EncType::NONE;
+    if (haveType) {
+        if (!EncoderPorts::typeFromName(String(doc["type"].as<const char*>()), type)) {
+            interface.println(F("ERR type must be none|mt6835|orbis|orbis_mt|rm08"));
+            return;
+        }
+        if (!EncoderPorts::typeAllowed(port - 1, type)) {
+            interface.println(F("ERR ports 1-3 (SPI) take none|mt6835|orbis|orbis_mt; ports 4-5 (SSI) take none|rm08"));
+            return;
+        }
+    }
+    if (portUnderControl(port - 1)) {
+        interface.println(F("ERR a control loop uses that encoder -- CTRLCONFIG enabled:false for it first"));
         return;
     }
-    if (port == 1 && ctrlEnabled) {
-        interface.println(F("ERR control loop uses ENC1 -- CTRLCONFIG enabled:false first"));
+    if (haveInvert) sensors.encoderPorts().setInvert(port - 1, doc["invert"].as<bool>());
+    if (!haveType) {
+        interface.println(F("OK"));
         return;
     }
     if (sensors.encoderPorts().configure(port - 1, type)) interface.println(F("OK"));
     else interface.println(F("ERR configured, but no valid reading yet -- check wiring / part type"));
+}
+
+// ADCCAL -- strain-gauge calibration, engineering = gain * mV + offset. JSON {"channel":1|2,"gain":..,"offset":..}
+// (omitted fields keep their value). Held in RAM only: the host sends it on connect.
+void SetAdcCal(SCPI_C commands, SCPI_P parameters, Stream& interface) {
+    String json = interface.readStringUntil('\n');
+    json.trim();
+
+    JsonDocument doc;
+    if (deserializeJson(doc, json)) {
+        interface.println(F("ERR bad JSON"));
+        return;
+    }
+    int ch = doc["channel"] | 0;
+    if (ch < 1 || ch > 2) {
+        interface.println(F("ERR channel must be 1 or 2 (ADC1, ADC2)"));
+        return;
+    }
+    float gain = doc["gain"] | sensors.adcGainOf(ch - 1);
+    float offset = doc["offset"] | sensors.adcOffsetOf(ch - 1);
+    if (!isfinite(gain) || !isfinite(offset)) {
+        interface.println(F("ERR gain and offset must be finite numbers"));
+        return;
+    }
+    sensors.setAdcCal(ch - 1, gain, offset);
+    interface.println(F("OK"));
+}
+
+void GetAdcCal(SCPI_C commands, SCPI_P parameters, Stream& interface) {
+    JsonDocument doc;
+    JsonArray arr = doc["adc"].to<JsonArray>();
+    for (uint8_t i = 0; i < 2; i++) {
+        JsonObject o = arr.add<JsonObject>();
+        o["channel"] = i + 1;
+        o["gain"] = sensors.adcGainOf(i);
+        o["offset"] = sensors.adcOffsetOf(i);
+    }
+    serializeJson(doc, interface);
+    interface.println();
 }
 
 // Software zero only (RAM offset, lost on reboot). Zeroing the CONTROL
@@ -676,8 +816,8 @@ void SetEncConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
 void ZeroEncoderCmd(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     int port = parsePortParam(parameters, 0, interface);
     if (port < 0) return;
-    if (port == 0 && ctrlEnabled) {
-        interface.println(F("ERR control loop enabled -- CTRLCONFIG enabled:false first"));
+    if (portUnderControl(port)) {
+        interface.println(F("ERR a control loop uses that encoder -- CTRLCONFIG enabled:false for it first"));
         return;
     }
     if (!sensors.encoderPorts().active(port)) {
@@ -744,8 +884,8 @@ void SetZeroOffset(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     }
     int port = parsePortParam(parameters, 1, interface); // ZEROOFFSET <deg>[,<port>]
     if (port < 0) return;
-    if (port == 0 && ctrlEnabled) {
-        interface.println(F("ERR control loop enabled -- CTRLCONFIG enabled:false first"));
+    if (portUnderControl(port)) {
+        interface.println(F("ERR a control loop uses that encoder -- CTRLCONFIG enabled:false for it first"));
         return;
     }
     if (!sensors.encoderPorts().active(port)) {
@@ -912,6 +1052,8 @@ void setup() {
     scpi.RegisterCommand("SOFTSTOP?", &GetSoftStop);
     scpi.RegisterCommand("SOFTSTOPCONFIG", &SetSoftStopConfig);
     scpi.RegisterCommand("ABORT", &AbortCmd);
+    scpi.RegisterCommand("ADCCAL", &SetAdcCal);
+    scpi.RegisterCommand("ADCCAL?", &GetAdcCal);
 
     resetReasonName = resetReasonToString(rp2040.getResetReason());
     Serial.printf("[boot] last reset: %s\n", resetReasonName);
@@ -988,7 +1130,16 @@ void loop() {
 
     uint32_t nowUs = micros();
     float excitationValue = exciter.update(nowUs);
-    float controlOutputDeg = ctrlEnabled ? elevatorPid.update(sensors.encoderDeg()) : 0.0f;
+    float controlOutputDeg[NUM_AXES] = { 0.0f, 0.0f, 0.0f };
+    for (uint8_t a = 0; a < NUM_AXES; a++) {
+        if (!axisEnabled[a]) continue;
+        float angle = sensors.encoderDegPort(AXIS_PORT[a]);
+        if (sensors.encoderPorts().valid(AXIS_PORT[a]) && isfinite(angle)) {
+            controlOutputDeg[a] = axisPid[a].update(angle);
+        } else {
+            axisPid[a].reset(); // encoder not reading: output 0 and start clean when it comes back
+        }
+    }
     channelMixer.update(excitationValue, controlOutputDeg);
 
     HastaDaqSample live = buildLiveSample(excitationValue, controlOutputDeg);
