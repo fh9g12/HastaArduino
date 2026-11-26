@@ -15,6 +15,8 @@ classdef FakeBoard < handle
 
     properties
         LoopClosed (1,1) logical = true       % the soft-stop loop; false = open = STOP
+        OnTrigger = []                        % function handle called when a capture starts (stands in for TRIG_OUT)
+        LoopsFollowTarget (1,1) logical = false   % an enabled loop holds its encoder at the loop target (for tests)
     end
 
     properties (SetAccess = private)
@@ -128,7 +130,10 @@ classdef FakeBoard < handle
         end
 
         function deg = encDeg(obj, port, t)
-            if obj.Types(port) == "none"
+            axesByPort = ["pitch" "roll" "yaw"];
+            if obj.LoopsFollowTarget && port <= 3 && obj.Types(port) ~= "none" && obj.Ctrl.(axesByPort(port)).enabled
+                deg = obj.Ctrl.(axesByPort(port)).targetDeg;
+            elseif obj.Types(port) == "none"
                 deg = NaN;
             else
                 d = obj.encRaw(port, t) - obj.Zero(port);
@@ -366,6 +371,7 @@ classdef FakeBoard < handle
             if obj.Exc.armed && ~obj.isStopped()
                 obj.Active = true; obj.ActiveSince = t + obj.Exc.delayS;
             end
+            if ~isempty(obj.OnTrigger), obj.OnTrigger(); end   % the TRIG_OUT pulse
         end
 
         function k = chanIndex(obj, ch)

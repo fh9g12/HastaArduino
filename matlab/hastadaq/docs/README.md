@@ -55,6 +55,8 @@ matlab/hastadaq/
   tools/FakeBoard.m      a stand-in v2 board (TCP + UDP) for testing with no hardware
   tools/exportTurbulenceProfile.m   bakes the turbulence record into the firmware (HastaDrivers/src/TurbulenceProfile.h)
   docs/README.md         this file
+  docs/DaqClient.md      DaqClient guide for writing test scripts
+  docs/Tunnel.md         model + operator console + gust vane tests (wt.tunnel, scripts.Tunnel*)
 ```
 
 Packages mean **everything is called by its full name** (`wt.hasta.DaqClient`, `wt.hasta.HDCh.ElevL`, `wt.runNum.increment()`); MATLAB packages do not see their siblings by bare name, in scripts or inside the classes.
@@ -156,6 +158,8 @@ s.meta(2).ZeroRun                                       % the zero-run file for 
 The panel is checked only against `tools/FakeBoard.m` (add `tools` to the path, `fb = FakeBoard();`, then open the panel on `"127.0.0.1"`); it has not been run against a live board.
 
 ## DaqClient reference
+
+For writing test scripts (conventions, every method grouped by function, data fields, recipes, fake-board testing, safety rules) see **[`DaqClient.md`](DaqClient.md)**; the table below is a short summary.
 
 `hd = wt.hasta.DaqClient(boardIP, port=5025, timeoutS=20)`. Public settings: `TimeoutS` (reply timeout, default 20 s), `MaxAttempts` (default 5); read-only: `ReconnectCount`, `LastHealth`, `BoardIP`, `Port`; constant `MaxAngleDeg` (48.06). Options not given are **left unchanged** on the board.
 
