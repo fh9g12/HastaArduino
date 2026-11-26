@@ -5,7 +5,7 @@ classdef FakeBoard < handle
     %   delete(fb)
     %
     %   Speaks the same protocol as HastaDAQ_v2.ino (every command in its header
-    %   comment), including the two-line JSON commands, the 100-byte sample, the
+    %   comment), including the two-line JSON commands, the 104-byte sample, the
     %   ENCODERS?/ENCCONFIG/SOFTSTOP?/ABORT commands and the UDP stream. The
     %   "physics" is made up: encoders turn slowly, servo outputs follow
     %   trim + excGain*excitation, the soft stop can be flipped with
@@ -43,13 +43,15 @@ classdef FakeBoard < handle
         Trig = struct("outPulseMs", 10, "inEdge", "rising")
         UdpCfg = struct("ip", "0.0.0.0", "port", 0, "rateHz", 50, "enabled", false)
         SoftEnabled = true
+        DisableLoops = false      % SOFTSTOPCONFIG disableLoops: a stop also switches the control loops off
+        LoopsDisabled = false     % a stop has switched loops off (until a loop is enabled again)
         StopCount = 0
         WasStopped = true
         ClosedSince = NaN
         CapState = "IDLE"
         CapArmed = struct("durationS", 10, "sampleHz", 100)
         CapStart = 0
-        CapBuf = zeros(100, 0, "uint8")
+        CapBuf = zeros(104, 0, "uint8")
         LastSample = 0
         LastUdp = 0
         Pending = ""
@@ -93,6 +95,11 @@ classdef FakeBoard < handle
             obj.WasStopped = st;
             if st && (obj.Exc.armed || obj.Active)
                 obj.Exc.armed = false; obj.Active = false;
+            end
+            if st && obj.DisableLoops
+                for ax = ["pitch" "roll" "yaw"]
+                    if obj.Ctrl.(ax).enabled, obj.Ctrl.(ax).enabled = false; obj.LoopsDisabled = true; end
+                end
             end
             if obj.CapState == "CAPTURING"
                 interval = 1 / obj.CapArmed.sampleHz;
@@ -149,7 +156,31 @@ classdef FakeBoard < handle
             mv1 = 1.5 + 0.1*sin(t); mv2 = 2.5 - 0.1*cos(t);
             eng = [obj.AdcCal(1).gain * mv1 + obj.AdcCal(1).offset, obj.AdcCal(2).gain * mv2 + obj.AdcCal(2).offset];
             floats = single([mv1, mv2, enc1, 0.1 0.2 9.8, 0.01 -0.02 0.0, e, 0, servo, extra, eng, 0 0]);
-            bytes = [typecast(uint32(mod(round(tSec * 1e6), 2^32)), "uint8"), typecast(floats, "uint8")]';
+            bytes = [typecast(uint32(mod(round(tSec * 1e6), 2^32)), "uint8"), typecast(floats, "uint8"), ...
+                typecast(obj.statusWord(), "uint8")]';
+        end
+
+        function w = statusWord(obj)
+            %STATUSWORD The same bit layout as buildStatusWord() in HastaDAQ_v2.ino.
+            w = uint32(0);
+            if obj.isStopped(), w = bitset(w, 0 + 1); end
+            if obj.SoftEnabled, w = bitset(w, 1 + 1); end
+            if obj.Exc.armed, w = bitset(w, 2 + 1); end
+            if obj.Active, w = bitset(w, 3 + 1); end
+            for p = 1:5
+                if obj.Types(p) ~= "none", w = bitset(w, 3 + p + 1); end   % bits 4..8
+            end
+            axes_ = ["pitch" "roll" "yaw"];
+            for a = 1:3
+                c = obj.Ctrl.(axes_(a));
+                if c.enabled
+                    w = bitset(w, 8 + a + 1);                                       % bits 9..11
+                    if obj.Types(c.port) ~= "none", w = bitset(w, 11 + a + 1); end   % bits 12..14
+                end
+            end
+            if obj.CapState == "CAPTURING", w = bitset(w, 18 + 1); end
+            if obj.DisableLoops, w = bitset(w, 19 + 1); end
+            if obj.LoopsDisabled, w = bitset(w, 20 + 1); end
         end
 
         function onLine(obj, s)
@@ -212,6 +243,9 @@ classdef FakeBoard < handle
                     if isfield(body, "axis"), ax = lower(string(body.axis)); end
                     if ~ismember(ax, ["pitch" "roll" "yaw"]), reply = "ERR axis must be pitch|roll|yaw"; return, end
                     c = obj.Ctrl.(ax);
+                    if isfield(body, "enabled") && body.enabled && ~c.enabled && obj.DisableLoops && obj.isStopped()
+                        reply = "ERR the soft stop is STOPPED and set to switch the control loops off -- close the stop loop, or SOFTSTOPCONFIG disableLoops:false"; return
+                    end
                     if isfield(body, "enabled") && body.enabled && obj.Types(c.port) == "none"
                         reply = sprintf("ERR the %s loop uses ENC%d, which has no encoder configured (ENCCONFIG)", ax, c.port);
                         return
@@ -220,6 +254,7 @@ classdef FakeBoard < handle
                         if f ~= "axis", c.(f) = body.(f); end
                     end
                     obj.Ctrl.(ax) = c;
+                    if c.enabled, obj.LoopsDisabled = false; end
                 case "CTRLCONFIG?"
                     ax = "pitch";
                     if strlength(args) > 0, ax = lower(args); end
@@ -249,7 +284,7 @@ classdef FakeBoard < handle
                     end
                 case "DATA?"
                     n = size(obj.CapBuf, 2);
-                    write(s, uint8(char(sprintf("BIN %d 100\r\n", n))), "uint8");
+                    write(s, uint8(char(sprintf("BIN %d 104\r\n", n))), "uint8");
                     if n > 0, write(s, obj.CapBuf(:), "uint8"); end
                     reply = "";
                 case "ENCODER?"
@@ -310,9 +345,12 @@ classdef FakeBoard < handle
                 case "UDPCONFIG?", reply = string(jsonencode(obj.UdpCfg));
                 case "SOFTSTOP?"
                     reply = string(jsonencode(struct("enabled", obj.SoftEnabled, "stopped", obj.isStopped(), ...
-                        "pinHigh", ~obj.LoopClosed, "stopCount", obj.StopCount)));
+                        "pinHigh", ~obj.LoopClosed, "stopCount", obj.StopCount, ...
+                        "disableLoops", obj.DisableLoops, "loopsDisabled", obj.LoopsDisabled)));
                 case "SOFTSTOPCONFIG"
                     if isfield(body, "enabled"), obj.SoftEnabled = logical(body.enabled); end
+                    if isfield(body, "disableLoops"), obj.DisableLoops = logical(body.disableLoops); end
+                    if ~obj.DisableLoops, obj.LoopsDisabled = false; end
                 case "ABORT"
                     obj.Exc.armed = false; obj.Active = false;
                 otherwise
@@ -324,7 +362,7 @@ classdef FakeBoard < handle
             ok = obj.CapState == "ARMED";
             if ~ok, return, end
             t = obj.now_();
-            obj.CapStart = t; obj.LastSample = t - 1; obj.CapBuf = zeros(100, 0, "uint8"); obj.CapState = "CAPTURING";
+            obj.CapStart = t; obj.LastSample = t - 1; obj.CapBuf = zeros(104, 0, "uint8"); obj.CapState = "CAPTURING";
             if obj.Exc.armed && ~obj.isStopped()
                 obj.Active = true; obj.ActiveSince = t + obj.Exc.delayS;
             end

@@ -56,7 +56,7 @@ classdef UdpStream < handle
             if avail == 0, return, end
             dg = read(obj.Udp, avail, "uint8");
             lens = arrayfun(@(d) numel(d.Data), dg);
-            good = (lens == 68 | lens == 84 | lens == 100);
+            good = (lens == 68 | lens == 84 | lens == 100 | lens == 104);
             dg = dg(good); lens = lens(good);          % drop anything that isn't ours
             for sz = unique(lens(:)')
                 grp = dg(lens == sz);

@@ -68,6 +68,7 @@ classdef DaqGui < handle
         function build(obj, boardIP)
             ui = struct();
             fig = uifigure(Name="HastaDAQ test panel", Position=[40 40 1320 820]);
+            try fig.WindowState = "maximized"; catch, end   % fill the screen (needs R2021a or later)
             fig.CloseRequestFcn = @(~, ~) obj.shutdown();
             obj.Fig = fig;
             root = uigridlayout(fig, [3 1], RowHeight={'fit', '1x', 'fit'}, Padding=[6 6 6 6], RowSpacing=4);
@@ -119,7 +120,7 @@ classdef DaqGui < handle
             bottom.Layout.Row = 3;
             obj.autoPcIp();
             [obj.Cfg, obj.CfgSource] = wt.hasta.BoardConfig.load();
-            obj.showCfg();
+            obj.showCfg(); obj.showLoopCfg();
         end
 
         function buildLive(obj, tab)
@@ -221,16 +222,34 @@ classdef DaqGui < handle
 
         function buildControl(obj, tab)
             ui = obj.UI;
-            g = uigridlayout(tab, [1 3], ColumnWidth={'1x', '1.3x', '1x'});
+            g = uigridlayout(tab, [1 3], ColumnWidth={'1x', '1.3x', '1x'}, Scrollable="on");
             % --- controller
-            left = uigridlayout(g, [2 1], RowHeight={'fit', 'fit'}, Padding=[0 0 0 0]);
+            left = uigridlayout(g, [3 1], RowHeight={172, 280, 305}, Padding=[0 0 0 0], RowSpacing=4, Scrollable="on");
             left.Layout.Column = 1;
+            % on/off for each loop, and all three
+            pk = uipanel(left, Title="Controllers on the board");
+            pk.Layout.Row = 1;
+            kg = uigridlayout(pk, [5 4], RowHeight=repmat({"fit"}, 1, 5), ColumnWidth={26, "1x", 70, 70}, Padding=[6 4 6 4], RowSpacing=4);
+            loopNames = ["Pitch (ENC1)" "Roll (ENC2)" "Yaw (ENC3)"];
+            axisKeys = ["pitch" "roll" "yaw"];
+            for a = 1:3
+                ui.loopLamp(a) = put(uilamp(kg, Color=[0.6 0.6 0.6], Tooltip="grey = off, green = running, amber = on but its encoder is not valid (outputs 0), red = output at its limit"), a, 1);
+                ui.loopText(a) = put(uilabel(kg, Text=char(loopNames(a) + "  off")), a, 2);
+                put(uibutton(kg, Text="Enable", ButtonPushedFcn=@(~, ~) obj.enableAxis(axisKeys(a))), a, 3);
+                put(uibutton(kg, Text="Disable", ButtonPushedFcn=@(~, ~) obj.disableAxis(axisKeys(a))), a, 4);
+            end
+            ea = uibutton(kg, Text="ENABLE ALL (moves surfaces)", ButtonPushedFcn=@(~, ~) obj.enableAll());
+            ea.Layout.Row = 4; ea.Layout.Column = [1 3];
+            da = uibutton(kg, Text="Disable all", FontWeight="bold", ButtonPushedFcn=@(~, ~) obj.disableCtrl(true));
+            da.Layout.Row = 4; da.Layout.Column = 4;
+            kn = uilabel(kg, WordWrap="on", Text="Enable uses the settings last applied or loaded from the config file. State comes from the UDP stream.");
+            kn.Layout.Row = 5; kn.Layout.Column = [1 4]; kn.VerticalAlignment = "top";
             pc = uipanel(left, Title="Controller (error = encoder - target)");
-            pc.Layout.Row = 1;
-            cg = uigridlayout(pc, [11 2], RowHeight=repmat({'fit'}, 1, 11), ColumnWidth={110, '1x'});
+            pc.Layout.Row = 2;
+            cg = uigridlayout(pc, [9 2], RowHeight=repmat({"fit"}, 1, 9), ColumnWidth={110, "1x"}, Padding=[6 4 6 4], RowSpacing=4);
             put(uilabel(cg, Text="Loop"), 1, 1);
             ui.ctrlAxis = put(uidropdown(cg, Items={'pitch (ENC1)', 'roll (ENC2)', 'yaw (ENC3)'}, ItemsData={'pitch', 'roll', 'yaw'}, ...
-                Value='pitch', ValueChangedFcn=@(~, ~) obj.readCtrl()), 1, 2);
+                Value='pitch', ValueChangedFcn=@(~, ~) obj.axisChanged()), 1, 2);
             names = ["Kp" "Ki" "Kd" "Target (deg)" "Output limit (deg)"];
             defaults = [0.1 0.2 0.05 0 20];
             ui.ctrl = gobjects(1, 5);
@@ -240,18 +259,14 @@ classdef DaqGui < handle
             end
             c1 = uibutton(cg, Text="Apply settings (does not enable)", ButtonPushedFcn=@(~, ~) obj.applyCtrl());
             c1.Layout.Row = 7; c1.Layout.Column = [1 2];
-            ui.ctrlEnable = uibutton(cg, Text="ENABLE this loop (moves surfaces)", ButtonPushedFcn=@(~, ~) obj.enableCtrl());
-            ui.ctrlEnable.Layout.Row = 8; ui.ctrlEnable.Layout.Column = [1 2];
-            c3 = uibutton(cg, Text="Disable this loop", ButtonPushedFcn=@(~, ~) obj.disableCtrl(false));
-            c3.Layout.Row = 9; c3.Layout.Column = [1 2];
-            c5 = uibutton(cg, Text="Disable ALL loops", ButtonPushedFcn=@(~, ~) obj.disableCtrl(true));
-            c5.Layout.Row = 10; c5.Layout.Column = [1 2];
+            c2 = uibutton(cg, Text="Save this loop's settings (config file)", ButtonPushedFcn=@(~, ~) obj.saveCtrl());
+            c2.Layout.Row = 8; c2.Layout.Column = [1 2];
             c4 = uibutton(cg, Text="Read this loop from board", ButtonPushedFcn=@(~, ~) obj.readCtrl());
-            c4.Layout.Row = 11; c4.Layout.Column = [1 2];
+            c4.Layout.Row = 9; c4.Layout.Column = [1 2];
             % per-surface share of each loop
             pg = uipanel(left, Title="How much of each loop each surface gets (-1 .. 1)");
-            pg.Layout.Row = 2;
-            gg = uigridlayout(pg, [8 4], RowHeight=repmat({'fit'}, 1, 8), ColumnWidth={90, '1x', '1x', '1x'});
+            pg.Layout.Row = 3;
+            gg = uigridlayout(pg, [8 4], RowHeight=repmat({"fit"}, 1, 8), ColumnWidth={90, "1x", "1x", "1x"}, Padding=[6 4 6 4], RowSpacing=4);
             axisHeads = ["Pitch" "Roll" "Yaw"];
             for c = 1:3, put(uilabel(gg, Text=char(axisHeads(c)), FontWeight="bold"), 1, c + 1); end
             for k = 1:numel(obj.Surfaces)
@@ -260,16 +275,17 @@ classdef DaqGui < handle
                     ui.gain(k, a) = put(uieditfield(gg, "numeric", Value=0, Limits=[-1 1], ValueDisplayFormat='%.2f'), k + 1, a + 1);
                 end
             end
-            b1 = uibutton(gg, Text="Apply gains", ButtonPushedFcn=@(~, ~) obj.applyGains());
-            b1.Layout.Row = 7; b1.Layout.Column = [1 2];
-            b2 = uibutton(gg, Text="Read from board", ButtonPushedFcn=@(~, ~) obj.readGains());
-            b2.Layout.Row = 7; b2.Layout.Column = [3 4];
+            gb = uigridlayout(gg, [1 3], Padding=[0 0 0 0], ColumnSpacing=4);
+            gb.Layout.Row = 7; gb.Layout.Column = [1 4];
+            uibutton(gb, Text="Apply", ButtonPushedFcn=@(~, ~) obj.applyGains());
+            uibutton(gb, Text="Save (config)", ButtonPushedFcn=@(~, ~) obj.saveGains());
+            uibutton(gb, Text="Read", ButtonPushedFcn=@(~, ~) obj.readGains());
             gn = uilabel(gg, WordWrap="on", Text=["Surface output = trim + excitation gain x excitation + pitch gain x pitch loop + roll gain x roll loop + yaw gain x yaw loop. " ...
                 "The loops: pitch ENC1, roll ENC2, yaw ENC3. Gains of surfaces whose loop is enabled move them; needs 'Area clear'."]);
             gn.Layout.Row = 8; gn.Layout.Column = [1 4]; gn.VerticalAlignment = "top";
             % --- excitation
             pe = uipanel(g, Title="Excitation (shared waveform)");
-            eg = uigridlayout(pe, [13 2], RowHeight=repmat({'fit'}, 1, 13), ColumnWidth={110, '1x'});
+            eg = uigridlayout(pe, [14 2], RowHeight=repmat({'fit'}, 1, 14), ColumnWidth={110, '1x'});
             put(uilabel(eg, Text="Type"), 1, 1);
             ui.excType = put(uidropdown(eg, Items={'sine', 'cosine', 'chirp', 'step', 'stepseq'}, Value='sine'), 1, 2);
             en = ["freqHz" "f0" "f1" "periodS" "amplitudeDeg" "cycles" "delayS"];
@@ -289,24 +305,40 @@ classdef DaqGui < handle
             ui.excCh(3).Layout.Row = 11; ui.excCh(3).Layout.Column = 1;
             ui.excCh(4).Layout.Row = 11; ui.excCh(4).Layout.Column = 2;
             ui.excCh(5).Layout.Row = 12; ui.excCh(5).Layout.Column = 1;
-            bb = uigridlayout(eg, [1 3], Padding=[0 0 0 0]);
+            bb = uigridlayout(eg, [2 3], Padding=[0 0 0 0], RowHeight={'fit', 'fit'}, RowSpacing=4, ColumnSpacing=4);
             bb.Layout.Row = 13; bb.Layout.Column = [1 2];
-            uibutton(bb, Text="Apply (disarmed)", ButtonPushedFcn=@(~, ~) obj.applyExcite(false));
-            ui.excArm = uibutton(bb, Text="ARM (moves)", ButtonPushedFcn=@(~, ~) obj.applyExcite(true));
-            uibutton(bb, Text="Disarm", ButtonPushedFcn=@(~, ~) obj.act(@() obj.Hd.disarmExcitation(), "Disarm excitation"));
+            ui.excArm = uibutton(bb, Text="ARM", Tooltip="Send the settings, then arm the excitation and a capture. Nothing moves until a trigger: FIRE, or an edge on the trigger input.", ...
+                ButtonPushedFcn=@(~, ~) obj.armExcite(false));
+            uibutton(bb, Text="FIRE", Tooltip="The software trigger: starts the armed excitation and its capture now.", ...
+                ButtonPushedFcn=@(~, ~) obj.fireCapture());
+            runBtn = uibutton(bb, Text="RUN (arm + fire now)", FontWeight="bold", ...
+                Tooltip="Send the settings, arm, and start the excitation and capture straight away. MOVES THE SURFACES.", ...
+                ButtonPushedFcn=@(~, ~) obj.armExcite(true));
+            runBtn.Layout.Row = 2; runBtn.Layout.Column = [1 3];
+            dis = uibutton(bb, Text="Disarm", Tooltip="Stop and disarm the excitation (the soft stop and ABORT do the same).", ...
+                ButtonPushedFcn=@(~, ~) obj.act(@() obj.Hd.disarmExcitation(), "Disarm excitation"));
+            dis.Layout.Row = 1; dis.Layout.Column = 3;
+            en2 = uilabel(eg, WordWrap="on", Text=["ARM sends the settings and arms; the surfaces move when a trigger arrives (FIRE, or the trigger input). " ...
+                "RUN does ARM and FIRE in one go. The capture's duration and sample rate come from the Capture tab. " ...
+                "The excitation only starts if the soft stop is not STOPPED. 'Area clear' must be ticked for ARM and RUN."]);
+            en2.Layout.Row = 14; en2.Layout.Column = [1 2]; en2.VerticalAlignment = "top";
             % --- soft stop
             ps = uipanel(g, Title="Soft stop");
-            sg = uigridlayout(ps, [7 2], RowHeight=[{'fit', 'fit', 'fit', 'fit', 'fit'}, {'fit', '1x'}], ColumnWidth={'fit', '1x'});
+            sg = uigridlayout(ps, [7 2], RowHeight=[repmat({"fit"}, 1, 6), {"1x"}], ColumnWidth={"fit", "1x"});
             ui.stopLamp = put(uilamp(sg, Color=[0.6 0.6 0.6]), 1, 1);
             ui.stopText = put(uilabel(sg, Text="unknown"), 1, 2);
             ui.stopCount = put(uilabel(sg, Text="stops: --"), 2, 1); ui.stopCount.Layout.Column = [1 2];
             ui.stopEnabled = uicheckbox(sg, Text="Soft stop enabled (untick on a bench rig with no loop fitted)", Value=true, ...
                 ValueChangedFcn=@(s, ~) obj.act(@() obj.Hd.setSoftStopEnabled(s.Value), "Soft stop enable"));
             ui.stopEnabled.Layout.Row = 3; ui.stopEnabled.Layout.Column = [1 2];
+            ui.stopDisable = uicheckbox(sg, Text="A stop also switches the controllers OFF", Value=false, ...
+                Tooltip="For a model that is stable without the controllers. Saved in the config file and sent on every Connect. After a stop the controllers stay off until you enable them again.", ...
+                ValueChangedFcn=@(s, ~) obj.stopDisableChanged(s.Value));
+            ui.stopDisable.Layout.Row = 4; ui.stopDisable.Layout.Column = [1 2];
             note = uilabel(sg, WordWrap="on", Text=["Open loop (or cut cable) = STOP: the excitation is halted and disarmed; " ...
                 "trim, the controller, SBUS and captures keep running. After boot the input starts in STOP until the loop has been closed for 50 ms. " ...
                 "Not saved across a reboot."]);
-            note.Layout.Row = 4; note.Layout.Column = [1 2]; note.VerticalAlignment = "top";
+            note.Layout.Row = 5; note.Layout.Column = [1 2]; note.VerticalAlignment = "top";
             obj.UI = ui;
         end
 
@@ -333,8 +365,10 @@ classdef DaqGui < handle
             note = uilabel(g, WordWrap="on", Text=["The board reports calibrated = gain x mV + offset next to every raw mV reading, in captures and in the UDP stream, so both are logged. " ...
                 "Until a gain and offset are applied they are 1 and 0, so calibrated = mV. The values are held in the board's RAM; " ...
                 "the config file keeps them and they are sent when you Connect. The units text is only a label kept on the PC. " ...
-                "Shown values come from the UDP stream (Start stream)."]);
+                "Shown values come from the UDP stream (Start stream) and are averaged over the last 5 s."]);
             note.Layout.Row = 5; note.Layout.Column = [1 8]; note.VerticalAlignment = "top";
+            ui.adcAvgNote = uilabel(g, Text="Values shown are a 5 s average.", FontAngle="italic");
+            ui.adcAvgNote.Layout.Row = 6; ui.adcAvgNote.Layout.Column = [1 8]; ui.adcAvgNote.VerticalAlignment = "top";
             obj.UI = ui;
         end
 
@@ -490,7 +524,7 @@ classdef DaqGui < handle
         end
 
         function stopStream(obj)
-            if ~isempty(obj.Hd) && obj.PollFailures < 2   % don't wait on a board that has stopped answering
+            if ~isempty(obj.Hd) && obj.PollFailures < 3   % don't wait on a board that has stopped answering
                 hdq = obj.Hd;
                 oldAttempts = hdq.MaxAttempts; oldTimeout = hdq.TimeoutS;
                 hdq.MaxAttempts = 1; hdq.TimeoutS = 1;
@@ -621,19 +655,63 @@ classdef DaqGui < handle
                 ui.adcOffset(c).Value = obj.Cfg.adcOffset(c);
                 ui.adcUnits(c).Value = char(obj.Cfg.adcUnits(c));
             end
+            ui.stopDisable.Value = logical(obj.Cfg.stopDisablesLoops);
             ui.cfgInfo.Text = "Config from " + obj.CfgSource;
+        end
+
+        function showLoopCfg(obj)
+            %SHOWLOOPCFG Put the SAVED controller settings (for the selected loop) and surface gains into the
+            %Control tab's fields, where something is saved. Only on load/upload and when the loop is changed
+            %offline, so a typed-in value is never overwritten by an unrelated save.
+            ui = obj.UI;
+            ax = find(["pitch" "roll" "yaw"] == obj.ctrlAxisName());
+            saved = [obj.Cfg.ctrlKp(ax) obj.Cfg.ctrlKi(ax) obj.Cfg.ctrlKd(ax) obj.Cfg.ctrlTarget(ax) obj.Cfg.ctrlOutLimit(ax)];
+            for i = 1:5
+                if isfinite(saved(i)), ui.ctrl(i).Value = saved(i); end
+            end
+            for k = 1:size(obj.Cfg.mixGain, 1)
+                for a = 1:3
+                    if isfinite(obj.Cfg.mixGain(k, a)), ui.gain(k, a).Value = obj.Cfg.mixGain(k, a); end
+                end
+            end
+        end
+
+        function axisChanged(obj)
+            %AXISCHANGED The loop dropdown changed: read that loop from the board, or show what is saved.
+            if isempty(obj.Hd), obj.showLoopCfg(); else, obj.readCtrl(); end
         end
 
         function uploadConfig(obj)
             %UPLOADCONFIG Load the saved config and send it to the board (also done on Connect).
             if isempty(obj.Hd), obj.alert("Connect to the board first."); return, end
             [obj.Cfg, obj.CfgSource] = wt.hasta.BoardConfig.load();
-            obj.showCfg();
+            obj.showCfg(); obj.showLoopCfg();
             obj.act(@() obj.doUpload(), "Send saved config to board");
         end
 
         function doUpload(obj)
-            report = obj.Hd.applyConfig(obj.Cfg);
+            % A loop left enabled by an earlier session keeps driving the surfaces, and the board refuses to
+            % zero or re-orient an encoder a running loop uses. Say so, and offer to switch them off.
+            running = strings(1, 0);
+            for a = ["pitch", "roll", "yaw"]
+                try
+                    if obj.Hd.getControl(a).enabled, running(end+1) = a; end %#ok<AGROW>
+                catch
+                    % a board with fewer loops, or no answer: nothing to report for this one
+                end
+            end
+            if ~isempty(running)
+                obj.log("WARNING: control loop(s) already ENABLED on the board: " + strjoin(running, ", "));
+                sel = uiconfirm(obj.Fig, "The " + strjoin(running, ", ") + " control loop(s) are enabled on the board (left on by an earlier session) " + ...
+                    "and are driving the surfaces. The saved zeros and orientation cannot be sent for the encoders they use.\n\nDisable them now?", ...
+                    "Control loops are running", Options=["Disable them" "Leave them on"], DefaultOption="Disable them", CancelOption="Leave them on");
+                if sel == "Disable them"
+                    obj.Hd.disableControl("all");
+                    running = strings(1, 0);
+                    obj.log("Disabled all control loops.");
+                end
+            end
+            report = obj.Hd.applyConfig(obj.Cfg, loopsRunning=running);
             for s = report.Applied, obj.log("  sent: " + s); end
             for s = report.Skipped, obj.log("  NOT sent: " + s); end
             if ~isempty(report.Skipped)
@@ -673,19 +751,69 @@ classdef DaqGui < handle
             end
         end
 
-        function updateStrainLive(obj)
+        function updateEncoderLive(obj)
+            %UPDATEENCODERLIVE Angles and valid lamps of the Encoders tab, from the newest UDP sample.
             d = obj.Us.latest();
             if d.NumSamples < 1, return, end
-            mv = [d.Adc1Mv(end) d.Adc2Mv(end)];
+            ex = d.EncoderExtraDeg;
+            if isempty(ex), ex = nan(1, 4); else, ex = ex(end, :); end
+            deg = [d.EncoderDeg(end) ex];
+            valid = isfinite(deg);                       % older firmware: the best we can tell is "a number"
+            if ~isempty(d.StatusWord), valid = d.EncoderValid(end, :); end
+            for p = 1:5
+                obj.UI.encDeg(p).Text = sprintf("%9.3f", deg(p));
+                if obj.UI.encType(p).Value == "none"
+                    obj.UI.encValid(p).Color = [0.6 0.6 0.6];
+                else
+                    obj.UI.encValid(p).Color = ternary(valid(p), [0.1 0.7 0.2], [0.85 0.2 0.2]);
+                end
+            end
+        end
+
+        function updateControlLive(obj)
+            %UPDATECONTROLLIVE Soft-stop and the three loop lamps of the Control tab, from the stream's status word.
+            d = obj.Us.latest();
+            if d.NumSamples < 1 || isempty(d.StatusWord), return, end
+            stopped = d.SoftStopped(end); enabled = d.SoftStopEnabled(end);
+            obj.UI.stopLamp.Color = ternary(stopped, [0.85 0.2 0.2], [0.1 0.7 0.2]);
+            obj.UI.stopText.Text = ternary(~enabled, "ignored (disabled)", ternary(stopped, "STOP (loop open / settling)", "run (loop closed)"));
+            obj.UI.stopEnabled.Value = logical(enabled);
+            obj.UI.stopDisable.Value = logical(d.StopDisablesLoops(end));
+            if d.LoopsStoppedBySoftStop(end)
+                obj.UI.stopText.Text = "STOP: controllers switched OFF (enable them again when clear)";
+            end
+            loopNames = ["Pitch (ENC1)" "Roll (ENC2)" "Yaw (ENC3)"];
+            for a = 1:3
+                if ~d.LoopEnabled(end, a)
+                    color = [0.6 0.6 0.6]; word = "off";
+                elseif ~d.LoopRunning(end, a)
+                    color = [0.9 0.7 0.1]; word = "ON, encoder not valid: outputs 0";
+                elseif d.LoopSaturated(end, a)
+                    color = [0.85 0.2 0.2]; word = "ON, output at its limit";
+                else
+                    color = [0.1 0.7 0.2]; word = "ON";
+                end
+                obj.UI.loopLamp(a).Color = color;
+                obj.UI.loopText(a).Text = char(loopNames(a) + "  " + word);
+            end
+        end
+
+        function updateStrainLive(obj)
+            % 5 s moving average of the stream, so the readings are steady enough to calibrate against
+            d = obj.Us.recent(5);
+            if d.NumSamples < 1, return, end
+            mv = [mean(d.Adc1Mv, "omitnan") mean(d.Adc2Mv, "omitnan")];
+            span = (d.TimeMs(end) - d.TimeMs(1)) / 1000;
             for c = 1:2
                 obj.UI.adcMv(c).Text = sprintf("%10.4f", mv(c));
                 if isempty(d.Adc1Eng)
                     obj.UI.adcEng(c).Text = "n/a (old firmware)";
                 else
-                    eng = [d.Adc1Eng(end) d.Adc2Eng(end)];
+                    eng = [mean(d.Adc1Eng, "omitnan") mean(d.Adc2Eng, "omitnan")];
                     obj.UI.adcEng(c).Text = sprintf("%10.4f %s", eng(c), obj.UI.adcUnits(c).Value);
                 end
             end
+            obj.UI.adcAvgNote.Text = sprintf("Values shown are a 5 s average (%d samples, %.1f s of data so far).", d.NumSamples, span);
         end
 
         function readEncoders(obj)
@@ -759,31 +887,65 @@ classdef DaqGui < handle
             obj.act(@() obj.Hd.setControl(axis=a, Kp=v(1), Ki=v(2), Kd=v(3), targetDeg=v(4), outLimitDeg=v(5)), "Apply " + a + " controller settings");
         end
 
-        function enableCtrl(obj)
-            a = obj.ctrlAxisName();
+        function enableAxis(obj, a)
             if ~obj.requireSafe("Enabling the " + a + " controller"), return, end
-            v = [obj.UI.ctrl.Value];
-            obj.act(@() obj.enableWith(a, v), "Enable " + a + " controller");
+            obj.act(@() obj.Hd.enableControl(a), "Enable " + a + " controller");
         end
 
-        function enableWith(obj, a, v)
-            obj.Hd.setControl(axis=a, Kp=v(1), Ki=v(2), Kd=v(3), targetDeg=v(4), outLimitDeg=v(5));
-            obj.Hd.enableControl(a);
+        function disableAxis(obj, a)
+            obj.act(@() obj.Hd.disableControl(a), "Disable " + a + " controller");
         end
 
-        function disableCtrl(obj, all)
-            a = obj.ctrlAxisName();
-            if all
-                obj.act(@() obj.Hd.disableControl("all"), "Disable ALL controllers");
-            else
-                obj.act(@() obj.Hd.disableControl(a), "Disable " + a + " controller");
+        function enableAll(obj)
+            if ~obj.requireSafe("Enabling all three controllers"), return, end
+            obj.act(@() obj.enableEach(), "Enable all controllers");
+        end
+
+        function enableEach(obj)
+            for a = ["pitch" "roll" "yaw"]
+                obj.Hd.enableControl(a);
             end
+        end
+
+        function disableCtrl(obj, ~)
+            % "Disable all" is the only caller; the argument is kept so the button wiring stays simple.
+            obj.act(@() obj.Hd.disableControl("all"), "Disable ALL controllers");
+        end
+
+        function saveCtrl(obj)
+            %SAVECTRL Keep the selected loop's settings in the config file (sent again on every Connect).
+            ax = find(["pitch" "roll" "yaw"] == obj.ctrlAxisName());
+            v = [obj.UI.ctrl.Value];
+            obj.Cfg.ctrlKp(ax) = v(1); obj.Cfg.ctrlKi(ax) = v(2); obj.Cfg.ctrlKd(ax) = v(3);
+            obj.Cfg.ctrlTarget(ax) = v(4); obj.Cfg.ctrlOutLimit(ax) = v(5);
+            obj.saveCfg(obj.ctrlAxisName() + " controller settings");
+        end
+
+        function saveGains(obj)
+            %SAVEGAINS Keep the surface-by-loop gain table in the config file.
+            obj.Cfg.mixGain = reshape([obj.UI.gain.Value], numel(obj.Surfaces), 3);
+            obj.saveCfg("surface controller gains");
         end
 
         function readCtrl(obj)
             if isempty(obj.Hd), return, end   % also called when the loop dropdown changes
             a = obj.ctrlAxisName();
             obj.act(@() obj.fillCtrl(obj.Hd.getControl(a)), "Read " + a + " controller");
+        end
+
+        function stopDisableChanged(obj, v)
+            %STOPDISABLECHANGED The "a stop also switches the controllers off" tick box: send it to the board.
+            if isempty(obj.Hd)   % offline: it is a configuration setting, so just keep it for the next Connect
+                obj.Cfg.stopDisablesLoops = v;
+                obj.saveCfg("soft stop setting");
+                return
+            end
+            if ~obj.act(@() obj.Hd.setSoftStop(disableLoops=v), "Soft stop disables controllers = " + string(v))
+                obj.UI.stopDisable.Value = ~v;   % the board did not take it (e.g. older firmware)
+                return
+            end
+            obj.Cfg.stopDisablesLoops = v;   % part of the model configuration: kept in the config file, sent on every Connect
+            obj.saveCfg("soft stop setting");
         end
 
         function applyGains(obj)
@@ -802,9 +964,28 @@ classdef DaqGui < handle
             obj.UI.ctrl(4).Value = c.targetDeg; obj.UI.ctrl(5).Value = c.outLimitDeg;
         end
 
-        function applyExcite(obj, armed)
-            if armed && ~obj.requireSafe("Arming an excitation"), return, end
-            obj.act(@() obj.doExcite(armed), ternary(armed, "Arm excitation", "Apply excitation"));
+        function armExcite(obj, runNow)
+            %ARMEXCITE Send the settings, arm the excitation and a capture; with runNow also fire at once.
+            if runNow, what = "RUN (excitation and capture)"; else, what = "ARM"; end
+            if ~obj.requireSafe(what), return, end
+            dur = obj.UI.capDur.Value; hz = obj.UI.capHz.Value;
+            ok = obj.act(@() obj.doArm(runNow, dur, hz), what);
+            if ~ok, return, end
+            obj.CapturePending = true;
+            obj.UI.capStatus.Text = ternary(runNow, "capturing...", "armed, waiting for FIRE or an input edge");
+        end
+
+        function doArm(obj, runNow, dur, hz)
+            obj.doExcite(true);
+            if ~logical(obj.Hd.getExcitation().armed)
+                error("Excitation did not arm: the soft stop is STOPPED (loop open or still settling). " + ...
+                    "Close the soft-stop loop, or untick 'Soft stop enabled' on a bench rig with none fitted.");
+            end
+            if runNow
+                obj.Hd.run(dur, hz);     % arms the capture and triggers: the excitation starts with it
+            else
+                obj.Hd.arm(dur, hz);     % the capture waits for FIRE or the trigger input, and so does the excitation
+            end
         end
 
         function doExcite(obj, armed)
@@ -871,26 +1052,42 @@ classdef DaqGui < handle
                 if isempty(obj.Fig) || ~isvalid(obj.Fig), return, end
                 if obj.Busy || isempty(obj.Hd), return, end
                 obj.TickCount = obj.TickCount + 1;
+                tabTitle = obj.UI.tabs.SelectedTab.Title;
                 if ~isempty(obj.Us)
                     obj.Us.poll();   % cheap: only moves datagrams into the buffer
                     if mod(obj.TickCount, 5) == 0
                         obj.UI.streamInfo.Text = sprintf("%.0f samples/s, %d total", obj.Us.rate(), obj.Us.TotalSamples);
                     end
-                    % redraw about 3 times a second, and only while the Live tab is showing
+                    % redraw about 3 times a second, and only the tab that is showing
                     if mod(obj.TickCount, 3) == 0
-                        tabTitle = obj.UI.tabs.SelectedTab.Title;
                         if tabTitle == "Live" && ~obj.UI.pause.Value
                             obj.updateLive();
                             drawnow limitrate
+                        elseif tabTitle == "Encoders"
+                            obj.updateEncoderLive();
                         elseif tabTitle == "Strain gauges"
                             obj.updateStrainLive();
                         end
                     end
                 end
-                % Status poll every 0.5 s, but give up after two misses: a dead board
-                % must not make every tick wait for a timeout. Ping or Connect resumes it.
-                if mod(obj.TickCount, 5) == 0 && obj.PollFailures < 2
-                    obj.refreshStatus(false, true);
+                % Background polling over TCP is kept to what the UDP stream cannot tell us: the soft-stop
+                % state (only while the Control tab, which shows it, is open) and the progress of a capture.
+                % Encoder angles, strain and the rest come from the stream, so a Live tab or a bare Connect
+                % sends nothing. After three misses polling stops (a dead board must not make every tick
+                % wait for a timeout) and a short ping every 10 s resumes it; Ping or Connect resumes it at once.
+                % With a stream running the Control tab shows soft stop and loop state from the stream's status
+                % word, so the soft-stop poll is only needed without one.
+                streaming = false;
+                if tabTitle == "Control & Excite" && ~isempty(obj.Us) && obj.Us.rate() > 0
+                    streaming = ~isempty(obj.Us.latest().StatusWord);   % false for firmware without a status word
+                    if streaming && mod(obj.TickCount, 3) == 0, obj.updateControlLive(); end
+                end
+                if mod(obj.TickCount, 20) == 0 && (obj.CapturePending || (tabTitle == "Control & Excite" && ~streaming))
+                    if obj.PollFailures < 3
+                        obj.refreshStatus(false, true);
+                    elseif mod(obj.TickCount, 100) == 0
+                        obj.tryResume();
+                    end
                 end
             catch ME
                 obj.log("Tick error: " + ME.message);
@@ -906,12 +1103,16 @@ classdef DaqGui < handle
             if quick
                 hdq = obj.Hd;
                 oldAttempts = hdq.MaxAttempts; oldTimeout = hdq.TimeoutS;
-                hdq.MaxAttempts = 1; hdq.TimeoutS = 1;
+                hdq.MaxAttempts = 1; hdq.TimeoutS = 3;   % WiFi can add a second or two to one reply
                 restore = onCleanup(@() restoreClient(hdq, oldAttempts, oldTimeout));
             end
             try
+                % ENCODERS? (the longest reply) is asked for only by the buttons and on Connect, never by
+                % the background poll: live angles come from the UDP stream (updateEncoderLive).
                 try
-                    obj.applyEncoderStatus(obj.Hd.getEncoders(), setTypes);
+                    if ~quick
+                        obj.applyEncoderStatus(obj.Hd.getEncoders(), setTypes);
+                    end
                 catch ME
                     if ~contains(ME.message, "ERR"), rethrow(ME), end   % an original-firmware board has no ENCODERS?: no reply
                 end
@@ -921,6 +1122,7 @@ classdef DaqGui < handle
                     obj.UI.stopText.Text = ternary(~s.enabled, "ignored (disabled)", ternary(s.stopped, "STOP (loop open / settling)", "run (loop closed)"));
                     obj.UI.stopCount.Text = sprintf("stops since boot: %d", s.stopCount);
                     obj.UI.stopEnabled.Value = logical(s.enabled);
+                    if isfield(s, "disableLoops"), obj.UI.stopDisable.Value = logical(s.disableLoops); end
                 catch ME
                     if ~contains(ME.message, "ERR"), rethrow(ME), end
                 end
@@ -943,12 +1145,30 @@ classdef DaqGui < handle
             catch ME
                 if ME.identifier == "DaqClient:busy", return, end   % a button's command was on the wire: not a failure
                 obj.PollFailures = obj.PollFailures + 1;
-                obj.setStatus("No reply from board: " + ME.message, [0.85 0.2 0.2]);
-                if obj.PollFailures == 1, obj.log("Status poll failed: " + ME.message); end
-                if obj.PollFailures >= 2
-                    obj.setStatus("Board not responding - polling paused. Press Ping to retry.", [0.85 0.2 0.2]);
-                    obj.log("Status polling paused after repeated failures. Ping or Connect resumes it.");
+                obj.log(sprintf("Status poll failed (%d in a row): %s", obj.PollFailures, extractBefore(string(ME.message) + newline, newline)));
+                if obj.PollFailures >= 3
+                    obj.setStatus("Board not answering - status polling paused, retrying every 10 s (Ping to retry now)", [0.85 0.2 0.2]);
+                else
+                    obj.setStatus("Board slow to answer...", [0.9 0.7 0.1]);
                 end
+            end
+        end
+
+        function tryResume(obj)
+            %TRYRESUME While polling is paused: one short ping; if the board answers, resume.
+            if isempty(obj.Hd), return, end
+            obj.Busy = true; c = onCleanup(@() obj.setBusy(false));
+            hdq = obj.Hd;
+            oldAttempts = hdq.MaxAttempts; oldTimeout = hdq.TimeoutS;
+            hdq.MaxAttempts = 1; hdq.TimeoutS = 1;
+            restore = onCleanup(@() restoreClient(hdq, oldAttempts, oldTimeout));
+            try
+                hdq.ping();
+                obj.PollFailures = 0;
+                obj.setStatus("Connected", [0.1 0.7 0.2]);
+                obj.log("Board answering again: status polling resumed.");
+            catch
+                % still gone; try again in 10 s
             end
         end
 
@@ -985,6 +1205,15 @@ classdef DaqGui < handle
                 sprintf("exc  %7.3f deg", d.ExcitationDeg(end)); sprintf("ctrl P %7.3f deg", d.ControlOutputDeg(end))];
             if ~isempty(d.ControlRollDeg)
                 lines = [lines; sprintf("ctrl R %7.3f deg", d.ControlRollDeg(end)); sprintf("ctrl Y %7.3f deg", d.ControlYawDeg(end))];
+            end
+            if ~isempty(d.StatusWord)
+                flag = @(tf, a, b) ternary(tf, a, b);
+                en = d.LoopEnabled(end, :); run_ = d.LoopRunning(end, :); sat = d.LoopSaturated(end, :);
+                loops = strings(1, 3);
+                for a = 1:3, loops(a) = flag(~en(a), "-", flag(~run_(a), "!", flag(sat(a), "S", "R"))); end
+                lines = [lines; "stop  " + flag(d.SoftStopped(end), "STOPPED", "run"); ...
+                    "loops " + strjoin(loops, " ") + " (P R Y)"; ...
+                    "encV  " + strjoin(string(double(d.EncoderValid(end, :))), "")];
             end
             obj.UI.readout.Value = cellstr(lines);
         end

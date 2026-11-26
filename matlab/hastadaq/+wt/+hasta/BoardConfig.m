@@ -32,6 +32,10 @@ classdef BoardConfig
                 "adcGain", [1 1], ...
                 "adcOffset", [0 0], ...
                 "adcUnits", ["Nm" "Nm"], ...
+                "stopDisablesLoops", false, ...   % a soft stop also switches the control loops off (model setting)
+                "ctrlKp", nan(1, 3), "ctrlKi", nan(1, 3), "ctrlKd", nan(1, 3), ...   % per loop: pitch, roll, yaw (NaN = none saved)
+                "ctrlTarget", nan(1, 3), "ctrlOutLimit", nan(1, 3), ...
+                "mixGain", nan(5, 3), ...   % each surface (HDCh order) x loop (pitch, roll, yaw): the share of each loop it gets
                 "savedAt", "");
         end
 
@@ -141,6 +145,8 @@ classdef BoardConfig
                 if ~isfield(raw, f), continue, end
                 v = raw.(f);
                 switch f
+                    case {"ctrlKp", "ctrlKi", "ctrlKd", "ctrlTarget", "ctrlOutLimit", "mixGain"}
+                        cfg.(f) = wt.hasta.BoardConfig.numeric(v, size(cfg.(f)));
                     case {"zeroOffsetDeg", "adcGain", "adcOffset"}
                         if isempty(v), v = nan(size(cfg.(f))); end
                         cfg.(f) = double(v(:)');
@@ -149,6 +155,8 @@ classdef BoardConfig
                     case {"zeroSavedAt", "adcUnits"}
                         if ischar(v), v = {v}; end
                         cfg.(f) = string(v(:))';
+                    case "stopDisablesLoops"
+                        cfg.stopDisablesLoops = logical(v(1));
                     case "savedAt"
                         cfg.savedAt = string(v);
                     case "version"
@@ -156,6 +164,22 @@ classdef BoardConfig
                 end
             end
             cfg = wt.hasta.BoardConfig.check(cfg);
+        end
+
+        function m = numeric(v, sz)
+            %NUMERIC JSON value (numbers and nulls, nested or not) -> double array of size sz; NaN where unknown.
+            %A wrong-shaped value gives all NaN rather than an error, so one bad entry never blocks a connect.
+            if iscell(v)
+                v = cellfun(@(x) wt.hasta.BoardConfig.cellNumber(x), v);
+            end
+            m = nan(sz);
+            if isnumeric(v) && numel(v) == prod(sz)
+                m = reshape(double(v), sz);
+            end
+        end
+
+        function x = cellNumber(c)
+            if isnumeric(c) && isscalar(c), x = double(c); else, x = NaN; end
         end
 
         function cfg = check(cfg)
@@ -176,6 +200,10 @@ classdef BoardConfig
             cfg.adcOffset = double(cfg.adcOffset(:)');
             cfg.zeroSavedAt = string(cfg.zeroSavedAt(:))';
             cfg.adcUnits = string(cfg.adcUnits(:))';
+            cfg.stopDisablesLoops = logical(cfg.stopDisablesLoops(1));
+            for f = ["ctrlKp" "ctrlKi" "ctrlKd" "ctrlTarget" "ctrlOutLimit" "mixGain"]
+                cfg.(f) = wt.hasta.BoardConfig.numeric(cfg.(f), size(d.(f)));
+            end
         end
     end
 end

@@ -27,11 +27,27 @@ struct HastaDaqSample {
     float controlOutputDeg;
     float servoDeg[NUM_CHANNELS];
     float encExtraDeg[NUM_EXTRA_ENCODERS]; // ENC2..ENC5, NaN if not fitted
-    // appended after that (100 bytes per sample in total with 5 channels):
+    // appended after that (100 bytes with 5 channels, then the status word: 104):
     float adc1Eng, adc2Eng;                // calibrated strain-gauge values (gain * mV + offset, see ADCCAL)
     float controlRollDeg, controlYawDeg;   // roll and yaw PID outputs (controlOutputDeg is the pitch loop)
+    uint32_t statusWord;                   // health/state bits, see the STATUS_* constants below (104 bytes in all)
 };
-static_assert(sizeof(HastaDaqSample) == 4 * (4 + 3 + 3 + 2) + 4 * NUM_CHANNELS + 4 * NUM_EXTRA_ENCODERS + 4 * 4,
+// statusWord bits -- one word instead of a float per flag keeps the sample small. The same layout is decoded by
+// wt.hasta.DaqData (SoftStopped, EncoderValid, LoopEnabled, LoopRunning, LoopSaturated, ...).
+//   bit 0       soft stop is STOPPED (loop open, or still settling after boot) and enabled
+//   bit 1       soft stop input is honoured (SOFTSTOPCONFIG enabled)
+//   bit 2       excitation armed          bit 3  excitation active (running now)
+//   bits 4-8    encoder ENC1..ENC5 reading validly (an unfitted port reads as not valid)
+//   bits 9-11   control loop pitch/roll/yaw ENABLED
+//   bits 12-14  loop pitch/roll/yaw RUNNING (enabled AND its encoder valid; enabled but not running = outputs 0)
+//   bits 15-17  loop pitch/roll/yaw SATURATED (running and the output is at its limit)
+//   bit 18      a capture is running (CAPTURING)
+//   bit 19      the soft stop is set to also switch the control loops off (SOFTSTOPCONFIG disableLoops)
+//   bit 20      a stop has switched loops off (latched until a loop is enabled again)
+const uint8_t STATUS_BIT_STOPPED = 0, STATUS_BIT_SOFTSTOP_ENABLED = 1, STATUS_BIT_EXC_ARMED = 2, STATUS_BIT_EXC_ACTIVE = 3,
+    STATUS_BIT_ENC_VALID = 4, STATUS_BIT_LOOP_ENABLED = 9, STATUS_BIT_LOOP_RUNNING = 12, STATUS_BIT_LOOP_SATURATED = 15,
+    STATUS_BIT_CAPTURING = 18, STATUS_BIT_STOP_DISABLES_LOOPS = 19, STATUS_BIT_LOOPS_DISABLED_BY_STOP = 20;
+static_assert(sizeof(HastaDaqSample) == 4 * (4 + 3 + 3 + 2) + 4 * NUM_CHANNELS + 4 * NUM_EXTRA_ENCODERS + 4 * 4 + 4,
     "HastaDaqSample must pack with no padding -- DATA?/UDP send it raw over the wire");
 
 const uint16_t MAX_SAMPLES = 3000; // ~252KB at 5 channels + 4 extra encoders -- 15s at 200Hz / 30s at 100Hz

@@ -61,6 +61,8 @@ classdef DaqClient < handle
     properties (Access = private)
         Conn   % tcpclient
         InCall (1,1) logical = false   % true while a command is on the wire (see withRetries)
+        NeedResync (1,1) logical = false   % a command got no reply: the next one first re-synchronises (resync)
+        ConsecFails (1,1) double = 0       % commands in a row that got no reply
         ChanArraySupported = true   % false once an old board rejects an array CHANCONFIG
         % PID settings last sent from MATLAB, per axis (kp, ki, kd, targetDeg, outLimitDeg)
         ControlSettings = struct("pitch", struct(), "roll", struct(), "yaw", struct())
@@ -841,22 +843,30 @@ classdef DaqClient < handle
 
         % ---------------- stored configuration ----------------
 
-        function report = applyConfig(obj, cfg)
+        function report = applyConfig(obj, cfg, opts)
             %APPLYCONFIG Send a wt.hasta.BoardConfig to the board: encoder
-            %orientations, saved zero offsets and the strain-gauge
-            %calibration. The board forgets all of these on a restart, so
-            %do this after every connect. Nothing moves.
+            %orientations, saved zero offsets, the strain-gauge calibration,
+            %each control loop's Kp/Ki/Kd/target/output limit and every
+            %surface's share of each loop. The board forgets all of these on
+            %a restart, so do this after every connect. Nothing moves, and no
+            %loop is switched on.
             %
             %   cfg = wt.hasta.BoardConfig.load();
             %   report = hd.applyConfig(cfg);
             %
             %   An encoder that is not fitted, or one a control loop is
             %   using, cannot take a zero: it is skipped and listed in
-            %   report.Skipped with the board's reason. report.Applied lists
+            %   report.Skipped with the board's reason. The loop settings and
+            %   surface gains are skipped too while ANY loop is enabled
+            %   (changing them would move the surfaces). report.Applied lists
             %   what went through.
+            %
+            %   loopsRunning: the loops you already know are enabled, as a
+            %   string array (e.g. ["pitch" "roll"]); omit it and the board is asked.
             arguments
                 obj
                 cfg (1,1) struct
+                opts.loopsRunning (1,:) string = "?"
             end
             report = struct("Applied", strings(1, 0), "Skipped", strings(1, 0));
             fitted = false(1, 5);
@@ -898,6 +908,14 @@ classdef DaqClient < handle
                     report.Skipped(end+1) = sprintf("ADC%d calibration: %s", c, obj.shortError(ME));
                 end
             end
+            if legacy, return, end
+            try
+                obj.setSoftStop(disableLoops=cfg.stopDisablesLoops);
+                report.Applied(end+1) = "soft stop switches the controllers off = " + string(cfg.stopDisablesLoops);
+            catch ME
+                report.Skipped(end+1) = "soft stop setting: " + obj.shortError(ME);
+            end
+            report = obj.applyLoopConfig(cfg, opts.loopsRunning, report);
         end
 
         % ---------------- v2 soft stop ----------------
@@ -917,6 +935,28 @@ classdef DaqClient < handle
                 enabled (1,1) logical
             end
             obj.sendJson("SOFTSTOPCONFIG", struct("enabled", enabled));
+        end
+
+        function setSoftStop(obj, opts)
+            %SETSOFTSTOP Soft-stop options (v2 firmware SOFTSTOPCONFIG); omitted = unchanged.
+            %   enabled      false = ignore the soft-stop input (bench rig with no loop fitted)
+            %   disableLoops true  = a stop ALSO switches the three control loops off (for when the
+            %                        model is stable without them). They stay off until you enable
+            %                        them again, which is refused while the stop is active. Off at
+            %                        every board reboot: decide per session.
+            %   hd.setSoftStop(disableLoops=true)
+            arguments
+                obj
+                opts.enabled {mustBeScalarOrEmpty} = []
+                opts.disableLoops {mustBeScalarOrEmpty} = []
+            end
+            body = struct();
+            if ~isempty(opts.enabled), body.enabled = logical(opts.enabled); end            % JSON bools, not 0/1
+            if ~isempty(opts.disableLoops), body.disableLoops = logical(opts.disableLoops); end
+            if isempty(fieldnames(body))
+                error("DaqClient:badArgument", "Give enabled and/or disableLoops.");
+            end
+            obj.sendJson("SOFTSTOPCONFIG", body);
         end
 
         function abort(obj)
@@ -982,14 +1022,86 @@ classdef DaqClient < handle
             obj.InCall = false;
         end
 
+        function report = applyLoopConfig(obj, cfg, running, report)
+            %APPLYLOOPCONFIG Controller settings and per-surface loop gains from a BoardConfig (see applyConfig).
+            axisNames = ["pitch" "roll" "yaw"];
+            have = any(isfinite([cfg.ctrlKp cfg.ctrlKi cfg.ctrlKd cfg.ctrlTarget cfg.ctrlOutLimit])) ...
+                || any(isfinite(cfg.mixGain(:)));
+            if ~have, return, end
+            if isscalar(running) && running == "?"
+                running = strings(1, 0);
+                for a = axisNames
+                    try
+                        if obj.getControl(a).enabled, running(end+1) = a; end %#ok<AGROW>
+                    catch
+                        % a board with fewer loops: nothing running there
+                    end
+                end
+            end
+            if ~isempty(running)
+                report.Skipped(end+1) = "loop settings and surface gains: the " + strjoin(running, ", ") + ...
+                    " loop(s) are enabled (changing them would move the surfaces)";
+                return
+            end
+            for a = 1:3
+                vals = [cfg.ctrlKp(a) cfg.ctrlKi(a) cfg.ctrlKd(a) cfg.ctrlTarget(a) cfg.ctrlOutLimit(a)];
+                if ~any(isfinite(vals)), continue, end
+                try
+                    obj.setControl(axis=axisNames(a), Kp=cfg.ctrlKp(a), Ki=cfg.ctrlKi(a), Kd=cfg.ctrlKd(a), ...
+                        targetDeg=cfg.ctrlTarget(a), outLimitDeg=cfg.ctrlOutLimit(a));
+                    report.Applied(end+1) = sprintf("%s loop Kp %g Ki %g Kd %g target %g limit %g", axisNames(a), vals);
+                catch ME
+                    report.Skipped(end+1) = axisNames(a) + " loop settings: " + obj.shortError(ME);
+                end
+            end
+            surfaces = enumeration("wt.hasta.HDCh").';
+            names = ["ctrlGain" "ctrlGainRoll" "ctrlGainYaw"];
+            args = {};
+            for a = 1:3
+                col = cfg.mixGain(:, a).';
+                if numel(col) == numel(surfaces) && all(isfinite(col))
+                    args = [args, {char(names(a)), col}]; %#ok<AGROW>
+                end
+            end
+            if ~isempty(args)
+                try
+                    obj.setMix(surfaces, args{:});
+                    report.Applied(end+1) = "surface loop gains (" + strjoin(string(args(1:2:end)), ", ") + ")";
+                catch ME
+                    report.Skipped(end+1) = "surface loop gains: " + obj.shortError(ME);
+                end
+            end
+        end
+
         function s = shortError(~, ME)
             %SHORTERROR First line of an error message, for the applyConfig report.
             s = extractBefore(string(ME.message) + newline, newline);
         end
 
+        function resync(obj)
+            %RESYNC After a command got no reply, a late reply may still be on its way. Send *IDN? and
+            %read lines until its answer appears: everything before it is stale and is discarded.
+            if obj.Conn.NumBytesAvailable > 0
+                read(obj.Conn, obj.Conn.NumBytesAvailable, "uint8");
+            end
+            write(obj.Conn, uint8(char("*IDN?" + newline)));
+            started = tic;
+            while true
+                line = readline(obj.Conn);
+                if isempty(line) || ~isstring(line) || ismissing(line) || toc(started) > 2 * obj.TimeoutS
+                    error("DaqClient:noReply", "No reply from the board while re-synchronising (*IDN?, %g s).", obj.TimeoutS);
+                end
+                if contains(line, "Bristol")
+                    break
+                end
+            end
+            obj.NeedResync = false;
+        end
+
         function flushInput(obj)
             %FLUSHINPUT Drop stale bytes (e.g. from an earlier timeout) so
             %a reply can't be matched to the wrong command.
+            if obj.NeedResync, obj.resync(); end
             if obj.Conn.NumBytesAvailable > 0
                 read(obj.Conn, obj.Conn.NumBytesAvailable, "uint8");
             end
@@ -1043,11 +1155,16 @@ classdef DaqClient < handle
             %board didn't answer within the timeout (readline then returns
             %empty and warns, which otherwise surfaces as a cryptic
             %error further on).
+            started = tic;
             reply = readline(obj.Conn);
             if isempty(reply) || ~isstring(reply) || ismissing(reply)
+                pending = -1;
+                try pending = obj.Conn.NumBytesAvailable; catch, end
+                % pending > 0 means bytes DID arrive but no complete line: a reply cut short or without its
+                % line end. pending = 0 means nothing came back at all.
                 error("DaqClient:noReply", ...
-                    "No reply from the board to %s within %g s - WiFi dropped, board reset, or the connection went stale?", ...
-                    command, obj.TimeoutS);
+                    "No reply from the board to %s within %g s (waited %.2f s, %d bytes pending) - WiFi dropped, board reset, or the connection went stale?", ...
+                    command, obj.TimeoutS, toc(started), pending);
             end
         end
 
@@ -1076,6 +1193,7 @@ classdef DaqClient < handle
                     end
                     obj.Conn.Timeout = obj.TimeoutS;   % pick up any change to TimeoutS
                     out = attemptFcn(attempt);
+                    obj.ConsecFails = 0;
                     return
                 catch ME
                     transport = ~startsWith(ME.identifier, "DaqClient:") ...
@@ -1084,15 +1202,26 @@ classdef DaqClient < handle
                         rethrow(ME);
                     end
                     lastMsg = ME.message;
+                    % A reply that was only late would arrive after this and be read as the answer to the
+                    % NEXT command (a poll once got SOFTSTOP?'s reply for a CTRLCONFIG? it had not asked
+                    % for), so the next command first resynchronises on this same connection (flushInput).
+                    % A NEW connection is opened only after two failures in a row: each one leaves a
+                    % half-closed connection on the board's small TCP table, and a burst of reconnects
+                    % made the board refuse new connections for about a minute.
+                    obj.NeedResync = true;
+                    obj.ConsecFails = obj.ConsecFails + 1;
+                    if obj.ConsecFails >= 2 || isempty(obj.Conn)
+                        obj.Conn = [];
+                        obj.NeedResync = false;   % a fresh socket has nothing stale in it
+                    end
                     if ~retriable || attempt == obj.MaxAttempts
                         break
                     end
                     warning("DaqClient:reconnect", ...
-                        "%s: no reply (attempt %d of %d) - reconnecting and trying again.", ...
+                        "%s: no reply (attempt %d of %d) - trying again.", ...
                         label, attempt, obj.MaxAttempts);
-                    obj.Conn = [];             % forces a fresh connection next time round
-                    obj.ReconnectCount = obj.ReconnectCount + 1;
-                    pause(min(attempt, 5));    % brief back-off
+                    if isempty(obj.Conn), obj.ReconnectCount = obj.ReconnectCount + 1; end
+                    pause(min(attempt, 2) * 0.5);    % brief back-off
                 end
             end
             error("DaqClient:noReply", ...

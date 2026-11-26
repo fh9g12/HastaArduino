@@ -32,7 +32,7 @@ Order matters: each stage assumes the one before passed. Tick items as you go an
 ## 4. Sensors on the bench
 - [ ] ADC1/ADC2: with gauges (or a half-bridge stand-in) connected, readings are sensible and respond to a load.
 - [ ] IMU: accel about 9.8 m/s^2 total, gyro near 0 when still.
-- [ ] `DATA?` via `hd.capture(5,100)` parses (100-byte layout: `EncoderExtraDeg` populated, NaN for empty ports; `Adc1Eng`/`Adc2Eng` equal the mV until `setStrainCal`; `ControlRollDeg`/`ControlYawDeg`).
+- [ ] `DATA?` via `hd.capture(5,100)` parses (104-byte layout: `EncoderExtraDeg` populated, NaN for empty ports; `Adc1Eng`/`Adc2Eng` equal the mV until `setStrainCal`; `ControlRollDeg`/`ControlYawDeg`; `StatusWord` and its decoded views `SoftStopped`, `EncoderValid`, `LoopEnabled`, `LoopRunning`, `LoopSaturated`).
 - [ ] Strain calibration: `hd.setStrainCal(1, gain, offset)`; the `Adc1Eng` column follows. The GUI's Strain gauges tab saves it to the config file and sends it on Connect.
 
 ## 5. Encoders, one at a time
@@ -52,6 +52,7 @@ Send `ENCCONFIG` per port (it is not persistent) or edit `ENC_DEFAULT_TYPES`, th
 - [ ] TRIG_IN: a rising edge on the cable fires an armed capture (`ARM`, then drive the input). Repeat with `inEdge:"falling"`. Check at 3.3 V (weakest case for the FOD817A) and at the highest voltage you will use.
 - [ ] **Soft stop (GP16):** `SOFTSTOP?` with the loop closed shows `stopped:false` after about 50 ms; open the loop (or cut the cable): `stopped:true`. With a loop fitted, `EXCITE armed:true` stays disarmed while open. With **no** loop fitted the board stays stopped, so use `SOFTSTOPCONFIG {"enabled":false}` for bench work.
 - [ ] `ABORT` disarms an active excitation.
+- [ ] **Stop switches the controllers off (optional):** tick "A stop also switches the controllers OFF" on the Control tab (or `hd.setSoftStop(disableLoops=true)`). It is kept in the config file and sent on every Connect. With loops enabled, open the stop loop: all three loops go off, the status shows it, and enabling them is refused until the loop is closed again.
 
 ## 7. Servos (SBUS), only when 1-6 pass
 - [ ] Fit ONE servo, small command (`hd.setAngle(...)` a few degrees), confirm it moves and the direction.

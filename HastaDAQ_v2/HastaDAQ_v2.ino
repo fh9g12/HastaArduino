@@ -25,7 +25,7 @@
 //   - DATA?/UDP samples gain four appended floats (ENC2..ENC5 angles, NaN
 //     if not fitted; ENC4/ENC5 are the SSI ports): 84 bytes per sample with
 //     5 channels, vs 68. Four more follow (adc1Eng, adc2Eng, roll and yaw PID
-//     outputs): 100 bytes in all.
+//     outputs) and a status word (soft stop, encoder health, loop state): 104 bytes in all.
 //   - Three control loops (pitch ENC1, roll ENC2, yaw ENC3), per-encoder
 //     orientation (ENCCONFIG invert) and strain-gauge calibration (ADCCAL).
 //   - *IDN? reports HastaDAQ-v2.
@@ -185,8 +185,13 @@
 //   SOFTSTOP?      -> JSON: {"enabled":..,"stopped":..,"pinHigh":..,
 //                     "stopCount":..} -- stopped = the loop is open (or the
 //                     input is still settling after boot) and enabled.
-//   SOFTSTOPCONFIG -> JSON: {"enabled":true|false} -- false is a bench mode
-//                     for a rig with no stop loop fitted (input ignored).
+//   SOFTSTOPCONFIG -> JSON: {"enabled":true|false,"disableLoops":true|false} -- enabled
+//                     false is a bench mode for a rig with no stop loop fitted (input
+//                     ignored). disableLoops true (off at every boot) makes a stop ALSO
+//                     switch the control loops off, for when the model is stable without
+//                     them; they stay off until CTRLCONFIG enables them again, which is
+//                     refused while the stop is active. SOFTSTOP? reports disableLoops and
+//                     loopsDisabled.
 //   ABORT          -> halt and disarm the excitation now (same effect as the
 //                     soft-stop). Control loop, SBUS and captures keep running.
 //   SYS?           -> JSON link health: {"uptimeS","resetReason","wifiConnected",
@@ -299,6 +304,9 @@ const uint8_t AXIS_PORT[NUM_AXES] = { 0, 1, 2 };                  // ENC1, ENC2,
 const char* const AXIS_NAME[NUM_AXES] = { "pitch", "roll", "yaw" };
 PidController axisPid[NUM_AXES];
 bool axisEnabled[NUM_AXES] = { false, false, false };
+// Soft stop also switching the loops off (SOFTSTOPCONFIG "disableLoops"): off at every boot, decided per session.
+bool stopDisablesLoops = false;
+bool loopsDisabledByStop = false; // latched when a stop switched loops off; cleared when a loop is enabled again
 
 // Axis index from a name (case-insensitive), -1 if unknown.
 int axisFromName(const String& name) {
@@ -321,6 +329,30 @@ uint32_t maxLoopUs = 0;         // longest loop() since SYS? was last read
 bool clientWasConnected = false;
 const char* resetReasonName = "unknown";
 
+// The status word carried in every sample (bit layout: CaptureManager.h).
+uint32_t buildStatusWord() {
+    uint32_t w = 0;
+    if (softStop.stopped()) w |= 1UL << STATUS_BIT_STOPPED;
+    if (softStop.enabled()) w |= 1UL << STATUS_BIT_SOFTSTOP_ENABLED;
+    if (exciter.armed()) w |= 1UL << STATUS_BIT_EXC_ARMED;
+    if (exciter.active()) w |= 1UL << STATUS_BIT_EXC_ACTIVE;
+    const EncoderPorts& ports = sensors.encoderPorts();
+    for (uint8_t p = 0; p < EncoderPorts::NUM_PORTS; p++) {
+        if (ports.valid(p)) w |= 1UL << (STATUS_BIT_ENC_VALID + p);
+    }
+    for (uint8_t a = 0; a < NUM_AXES; a++) {
+        if (!axisEnabled[a]) continue;
+        w |= 1UL << (STATUS_BIT_LOOP_ENABLED + a);
+        if (!ports.valid(AXIS_PORT[a])) continue;
+        w |= 1UL << (STATUS_BIT_LOOP_RUNNING + a);
+        if (fabsf(axisPid[a].lastOutput()) >= 0.999f * axisPid[a].outputLimit()) w |= 1UL << (STATUS_BIT_LOOP_SATURATED + a);
+    }
+    if (capture.state() == CaptureManager::State::CAPTURING) w |= 1UL << STATUS_BIT_CAPTURING;
+    if (stopDisablesLoops) w |= 1UL << STATUS_BIT_STOP_DISABLES_LOOPS;
+    if (loopsDisabledByStop) w |= 1UL << STATUS_BIT_LOOPS_DISABLED_BY_STOP;
+    return w;
+}
+
 HastaDaqSample buildLiveSample(float excitationValue, const float* controlOutputDeg) {
     HastaDaqSample s;
     s.tUs = 0; // overwritten by CaptureManager/UdpStreamer, whichever consumes it
@@ -335,6 +367,7 @@ HastaDaqSample buildLiveSample(float excitationValue, const float* controlOutput
     s.controlOutputDeg = controlOutputDeg[0]; // pitch
     s.controlRollDeg = controlOutputDeg[1];
     s.controlYawDeg = controlOutputDeg[2];
+    s.statusWord = buildStatusWord();
     for (uint8_t i = 0; i < NUM_CHANNELS; i++) s.servoDeg[i] = channelMixer.lastCommandedDeg(i);
     for (uint8_t k = 0; k < NUM_EXTRA_ENCODERS; k++) s.encExtraDeg[k] = sensors.encoderDegPort(k + 1); // ENC2..ENC5
     return s;
@@ -351,6 +384,16 @@ bool doTrigger() {
 }
 
 // ---------------- SCPI command handlers ----------------
+
+// Sends a JSON reply as ONE write. serializeJson(doc, interface) would hand the WiFi client one byte at a time (every
+// byte its own TCP segment with NoDelay on): a 600-byte ENCODERS? reply then took long enough to hit the host's
+// timeout, and the late tail corrupted the next reply.
+void replyJson(const JsonDocument& doc, Stream& interface) {
+    String out;
+    serializeJson(doc, out);
+    out += "\r\n";
+    interface.print(out);
+}
 
 void Identify(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     interface.println(F("Bristol FARG,HastaDAQ-v2,2,0.1"));
@@ -452,8 +495,7 @@ void GetChanConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     doc["trimDeg"] = channelMixer.trimDeg(ch);
     doc["chMin"] = channelMixer.chMin(ch);
     doc["chMax"] = channelMixer.chMax(ch);
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 void SetExcite(SCPI_C commands, SCPI_P parameters, Stream& interface) {
@@ -537,8 +579,7 @@ void GetExcite(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     for (int i = 0; i < exciter.nDwells(); ++i) dw.add(exciter.dwell(i));
     doc["armed"] = exciter.armed();
     doc["active"] = exciter.active(); // read-only -- is it actually oscillating right now
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 void SetCtrlConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
@@ -572,6 +613,11 @@ void SetCtrlConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
         return;
     }
 
+    if (enable && !axisEnabled[a] && stopDisablesLoops && softStop.stopped()) {
+        interface.println(F("ERR the soft stop is STOPPED and set to switch the control loops off -- close the stop loop, or SOFTSTOPCONFIG disableLoops:false"));
+        return;
+    }
+
     float kp = doc["kp"] | pid.kp();
     float ki = doc["ki"] | pid.ki();
     float kd = doc["kd"] | pid.kd();
@@ -581,6 +627,7 @@ void SetCtrlConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
 
     if (enable && !axisEnabled[a]) pid.reset(); // clear stale integral/dt on the off->on transition
     axisEnabled[a] = enable;
+    if (enable) loopsDisabledByStop = false;
 
     interface.println(F("OK"));
 }
@@ -605,8 +652,7 @@ void GetCtrlConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     doc["targetDeg"] = pid.target();
     doc["outLimitDeg"] = pid.outputLimit();
     doc["enabled"] = axisEnabled[a];
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 void RunCapture(SCPI_C commands, SCPI_P parameters, Stream& interface) {
@@ -721,8 +767,7 @@ void GetEncoders(SCPI_C commands, SCPI_P parameters, Stream& interface) {
             }
         }
     }
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 void SetEncConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
@@ -806,8 +851,7 @@ void GetAdcCal(SCPI_C commands, SCPI_P parameters, Stream& interface) {
         o["gain"] = sensors.adcGainOf(i);
         o["offset"] = sensors.adcOffsetOf(i);
     }
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 // Software zero only (RAM offset, lost on reboot). Zeroing the CONTROL
@@ -857,8 +901,7 @@ void GetSys(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     doc["wifiDrops"] = wifiDrops;
     doc["maxLoopMs"] = maxLoopUs / 1000.0;
     maxLoopUs = 0; // report the worst case since last asked
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 // The raw (absolute, 0-360) encoder angle that currently reads as 0 deg.
@@ -904,8 +947,9 @@ void GetSoftStop(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     doc["stopped"] = softStop.stopped();
     doc["pinHigh"] = softStop.level(); // true = loop open
     doc["stopCount"] = softStop.stopCount();
-    serializeJson(doc, interface);
-    interface.println();
+    doc["disableLoops"] = stopDisablesLoops;       // a stop also switches the control loops off
+    doc["loopsDisabled"] = loopsDisabledByStop;    // ... and has done so since a loop was last enabled
+    replyJson(doc, interface);
 }
 
 void SetSoftStopConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
@@ -918,6 +962,8 @@ void SetSoftStopConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
         return;
     }
     softStop.setEnabled(doc["enabled"] | softStop.enabled());
+    stopDisablesLoops = doc["disableLoops"] | stopDisablesLoops;
+    if (!stopDisablesLoops) loopsDisabledByStop = false;
     interface.println(F("OK"));
 }
 
@@ -951,8 +997,7 @@ void GetTrigConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     JsonDocument doc;
     doc["outPulseMs"] = triggerIO.outPulseMs();
     doc["inEdge"] = (triggerIO.inEdge() == RISING) ? "rising" : "falling";
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 void SetUdpConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
@@ -986,8 +1031,7 @@ void GetUdpConfig(SCPI_C commands, SCPI_P parameters, Stream& interface) {
     doc["port"] = udpStreamer.port();
     doc["rateHz"] = udpStreamer.rateHz();
     doc["enabled"] = udpStreamer.enabled();
-    serializeJson(doc, interface);
-    interface.println();
+    replyJson(doc, interface);
 }
 
 // ---------------- setup / loop ----------------
@@ -1122,6 +1166,21 @@ void loop() {
     if (softStop.stopped() && (exciter.armed() || exciter.active())) {
         exciter.setArmed(false);
         Serial.printf("[%lu ms] [SOFTSTOP] excitation halted and disarmed\n", (unsigned long)millis());
+    }
+    // Optional (SOFTSTOPCONFIG "disableLoops", off at every boot): a stop also switches the control loops OFF, for
+    // when the model is stable without them. They stay off until enabled again, and cannot be enabled while stopped.
+    if (stopDisablesLoops && softStop.stopped()) {
+        bool anyOff = false;
+        for (uint8_t a = 0; a < NUM_AXES; a++) {
+            if (!axisEnabled[a]) continue;
+            axisEnabled[a] = false;
+            axisPid[a].reset();
+            anyOff = true;
+        }
+        if (anyOff) {
+            loopsDisabledByStop = true;
+            Serial.printf("[%lu ms] [SOFTSTOP] control loops switched OFF\n", (unsigned long)millis());
+        }
     }
 
     if (triggerIO.pollPending()) doTrigger();

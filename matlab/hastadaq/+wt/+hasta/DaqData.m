@@ -44,6 +44,10 @@ classdef DaqData
         ControlRollDeg (:,1) double = double.empty(0, 1)
         ControlYawDeg (:,1) double = double.empty(0, 1)
 
+        % Status bits carried in every sample (104-byte firmware; empty otherwise). The decoded views are
+        % the Dependent properties below: SoftStopped, EncoderValid, LoopEnabled, LoopRunning, LoopSaturated, ...
+        StatusWord (:,1) uint32 = uint32.empty(0, 1)
+
         % Commanded angle of each servo (deg from centre).
         RUDDER_Angle (:,1) double = double.empty(0, 1)
         ELEV_R_Angle (:,1) double = double.empty(0, 1)
@@ -56,6 +60,18 @@ classdef DaqData
         Time          % seconds since the first sample
         NumSamples
         ServoAngles   % N x 5, columns in wt.hasta.HDCh declaration order
+        % Decoded StatusWord (logical, one row per sample; empty without a status word):
+        SoftStopped        % N x 1  soft stop is stopping the excitation (loop open / settling), and enabled
+        SoftStopEnabled    % N x 1  the soft-stop input is honoured
+        ExcitationArmed    % N x 1
+        ExcitationActive   % N x 1  running right now
+        EncoderValid       % N x 5  ENC1..ENC5 reading validly
+        LoopEnabled        % N x 3  pitch, roll, yaw loop switched on
+        LoopRunning        % N x 3  enabled AND its encoder valid (otherwise the loop outputs 0)
+        LoopSaturated      % N x 3  running with its output at the limit
+        Capturing          % N x 1
+        StopDisablesLoops  % N x 1  the soft stop is set to also switch the control loops off
+        LoopsStoppedBySoftStop  % N x 1  a stop has switched loops off (until a loop is enabled again)
     end
 
     properties (Constant, Access = private)
@@ -77,7 +93,12 @@ classdef DaqData
             % HastaDAQ v2 firmware appends four more floats (ENC2..ENC5)
             % after the servo angles; the original firmware does not.
             numExtra = 0;
+            hasStatus = false;   % 104-byte samples: a uint32 status word after the calibrated values
             hasCal = false;   % v2.1 firmware: four more floats after ENC2..ENC5 (calibrated gauges, roll/yaw PID)
+            if numChannels == numel(surfaces) + wt.hasta.DaqData.NumExtraEncoders + 4 + 1
+                hasStatus = true;
+                numChannels = numChannels - 1;
+            end
             if numChannels == numel(surfaces) + wt.hasta.DaqData.NumExtraEncoders + 4
                 hasCal = true;
                 numChannels = numChannels - 4;
@@ -123,6 +144,9 @@ classdef DaqData
                 obj.ControlRollDeg = cal(:, 3);
                 obj.ControlYawDeg = cal(:, 4);
             end
+            if hasStatus
+                obj.StatusWord = typecast(reshape(raw(end-3:end, :), [], 1), "uint32");
+            end
         end
     end
 
@@ -138,6 +162,27 @@ classdef DaqData
         function n = get.NumSamples(obj)
             n = numel(obj.TimeMs);
         end
+
+        function b = statusBits(obj, first, count)
+            %STATUSBITS Bits first..first+count-1 (0-based) of every StatusWord, as N x count logical.
+            w = obj.StatusWord;
+            b = false(numel(w), count);
+            for k = 1:count
+                b(:, k) = bitget(w, first + k) ~= 0;   % bitget is 1-based
+            end
+        end
+
+        function b = get.SoftStopped(obj), b = obj.statusBits(0, 1); end
+        function b = get.SoftStopEnabled(obj), b = obj.statusBits(1, 1); end
+        function b = get.ExcitationArmed(obj), b = obj.statusBits(2, 1); end
+        function b = get.ExcitationActive(obj), b = obj.statusBits(3, 1); end
+        function b = get.EncoderValid(obj), b = obj.statusBits(4, 5); end
+        function b = get.LoopEnabled(obj), b = obj.statusBits(9, 3); end
+        function b = get.LoopRunning(obj), b = obj.statusBits(12, 3); end
+        function b = get.LoopSaturated(obj), b = obj.statusBits(15, 3); end
+        function b = get.Capturing(obj), b = obj.statusBits(18, 1); end
+        function b = get.StopDisablesLoops(obj), b = obj.statusBits(19, 1); end
+        function b = get.LoopsStoppedBySoftStop(obj), b = obj.statusBits(20, 1); end
 
         function a = get.ServoAngles(obj)
             surfaces = enumeration("wt.hasta.HDCh");
@@ -216,6 +261,9 @@ classdef DaqData
                 T.Adc2Eng = obj.Adc2Eng;
                 T.ControlRollDeg = obj.ControlRollDeg;
                 T.ControlYawDeg = obj.ControlYawDeg;
+            end
+            if ~isempty(obj.StatusWord)
+                T.StatusWord = obj.StatusWord;
             end
         end
     end
